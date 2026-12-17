@@ -21,3 +21,12 @@
 - Implemented versioned, configurable provisional scoring engine (`backend/common/scoring.py`, `ScoringConfig` `v1-provisional-baseline`) with uncalibrated canopy assumption (`min_temp_c - 2.5`), wind tiers, unrounded band thresholds (`ELEVATED >= 70`, `WATCH >= 45`, `LOW >= 20`, `MINIMAL < 20`), median candidate aggregation, and safety rules (`UNAVAILABLE`, `STALE > 6h`, `UNCERTAIN` on `< 2` models / `> 3°C` spread / band conflict, `alert_eligible` only when `LIVE` and all 4 default models agree on `ELEVATED`).
 - Added local scoring CLI (`backend/tools/score_forecast.py`) supporting explicit `--snapshot` or `--summary` files without network, AWS, or Telegram calls.
 - Added Gate 2 test suite (`backend/tests/test_scoring.py`) and verified all 25 tests across Gate 1 and Gate 2 plus scoring of the six saved `2026-12-18` Open-Meteo snapshots.
+
+## 2026-12-17 — Gate 2 safety hardening & Gate 3 historical replay + limited evaluation
+- Fixed Gate 2 safety gaps in `backend/common/scoring.py` and `backend/tools/score_forecast.py`:
+  - Blocked promoting `TEST`, `REPLAY`, missing, or unknown `data_mode` to `LIVE` via overrides.
+  - Enforced `UNAVAILABLE` when `data_status == "unavailable"` or `error` is set, even if leftover model entries exist.
+  - Restricted `LIVE` `alert_eligible` to valid upcoming `night_date` matching IST evaluation date and evaluated strictly before `D 18:00` IST.
+- Implemented historical replay engine (`backend/common/replay.py`, `backend/tools/replay_forecast.py`) using `https://single-runs-api.open-meteo.com/v1/forecast` (without `start_date`/`end_date`, validating the 14 UTC-aligned hourly slots inside `[D 18:00, D+1 08:00]` IST, enforcing conservative `6.0h` assumed release margin, preserving `retrieved_at` separately from `simulated_decision_at` without fabricating historical `fetched_at`, and blocking `alert_eligible`).
+- Implemented primary WMO SYNOP parser and strategy evaluation (`backend/common/evaluation.py`) comparing JMA, ECMWF, ICON, GFS, median ensemble, coldest-model, and Pala uncertainty-aware decisions against OGIMET WMO SYNOP observations (`42170` Churu co-located, `42249` Sikar proximal district station). Genuine field frost labels are unavailable in WMO SYNOP feeds, so frost classification accuracy cannot yet be evaluated on real observations.
+- Added Gate 3 unit tests (`backend/tests/test_replay.py`, `backend/tests/test_evaluation.py`) and Part A regression tests; all 38 tests pass.

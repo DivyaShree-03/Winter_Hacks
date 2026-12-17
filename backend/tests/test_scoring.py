@@ -395,6 +395,135 @@ class TestGate2ScoringEngine(unittest.TestCase):
             rc_missing = run_cli(["--snapshot", "nonexistent_snapshot.json"])
         self.assertEqual(rc_missing, 2)
 
+    def test_regression_cannot_promote_test_or_replay_to_live(self) -> None:
+        models = {
+            mid: _make_model_entry(mid, min_temp_c=-1.0, dew_point_c=-4.0, mean_cloud_pct=0.0, wind_kmh=4.0)
+            for mid in REQUESTED_MODELS
+        }
+        eval_dt = datetime(2026, 12, 17, 9, 15, tzinfo=IST_TZ)
+
+        for mode in ("TEST", "REPLAY"):
+            summary = _make_summary(models, data_mode=mode)
+            with self.assertRaises(ValueError):
+                score_weather_summary(summary, evaluated_at=eval_dt, data_mode="LIVE")
+
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / f"{mode.lower()}_summary.json"
+                path.write_text(json.dumps(summary), encoding="utf-8")
+                err_buf = io.StringIO()
+                with patch("sys.stderr", err_buf):
+                    rc = run_cli(
+                        [
+                            "--summary",
+                            str(path),
+                            "--evaluated-at",
+                            eval_dt.isoformat(),
+                            "--data-mode",
+                            "LIVE",
+                        ]
+                    )
+                self.assertEqual(rc, 2)
+                self.assertIn("Cannot promote", err_buf.getvalue())
+
+    def test_regression_missing_or_unknown_data_mode_never_becomes_live(self) -> None:
+        models = {
+            mid: _make_model_entry(mid, min_temp_c=-1.0, dew_point_c=-4.0, mean_cloud_pct=0.0, wind_kmh=4.0)
+            for mid in REQUESTED_MODELS
+        }
+        eval_dt = datetime(2026, 12, 17, 9, 15, tzinfo=IST_TZ)
+
+        # Missing data_mode defaults safely to TEST and blocks LIVE promotion
+        missing_mode_summary = _make_summary(models)
+        del missing_mode_summary["data_mode"]
+        dec_default = score_weather_summary(missing_mode_summary, evaluated_at=eval_dt)
+        self.assertEqual(dec_default["data_mode"], "TEST")
+        self.assertFalse(dec_default["alert_eligible"])
+
+        with self.assertRaises(ValueError):
+            score_weather_summary(missing_mode_summary, evaluated_at=eval_dt, data_mode="LIVE")
+
+        # Unknown data_mode in snapshot cannot become LIVE via CLI --data-mode LIVE
+        with tempfile.TemporaryDirectory() as tmp:
+            snap_path = Path(tmp) / "unknown_mode_snap.json"
+            snap_path.write_text(
+                json.dumps(
+                    {
+                        "data_mode": "STAGING",
+                        "location_id": "fatehpur-sikar",
+                        "night_date": "2026-12-18",
+                        "fetched_at": "2026-12-17T09:00:00+05:30",
+                        "raw_response": None,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            err_buf = io.StringIO()
+            with patch("sys.stderr", err_buf):
+                rc = run_cli(["--snapshot", str(snap_path), "--data-mode", "LIVE"])
+            self.assertEqual(rc, 2)
+            self.assertIn("cannot be promoted to LIVE", err_buf.getvalue())
+
+    def test_regression_explicit_unavailable_or_error_stays_unavailable_with_leftover_models(self) -> None:
+        models = {
+            mid: _make_model_entry(mid, min_temp_c=-1.0, dew_point_c=-4.0, mean_cloud_pct=0.0, wind_kmh=4.0)
+            for mid in REQUESTED_MODELS
+        }
+        eval_dt = datetime(2026, 12, 17, 9, 15, tzinfo=IST_TZ)
+
+        explicit_unavail = _make_summary(models, data_mode="LIVE", data_status="unavailable")
+        dec_unavail = score_weather_summary(explicit_unavail, evaluated_at=eval_dt)
+        self.assertEqual(dec_unavail["decision_status"], "UNAVAILABLE")
+        self.assertEqual(dec_unavail["risk_band"], "UNAVAILABLE")
+        self.assertIsNone(dec_unavail["score"])
+        self.assertIsNone(dec_unavail["candidate_score"])
+        self.assertFalse(dec_unavail["alert_eligible"])
+
+        errored_summary = _make_summary(models, data_mode="LIVE", data_status="ok")
+        errored_summary["error"] = "upstream_partial_corruption"
+        dec_err = score_weather_summary(errored_summary, evaluated_at=eval_dt)
+        self.assertEqual(dec_err["decision_status"], "UNAVAILABLE")
+        self.assertIsNone(dec_err["score"])
+        self.assertFalse(dec_err["alert_eligible"])
+
+    def test_regression_live_alert_requires_consistent_upcoming_night_and_before_night_start(self) -> None:
+        models = {
+            mid: _make_model_entry(mid, min_temp_c=-1.0, dew_point_c=-4.0, mean_cloud_pct=0.0, wind_kmh=4.0)
+            for mid in REQUESTED_MODELS
+        }
+        fetch_dt = datetime(2026, 12, 17, 15, 0, tzinfo=IST_TZ)
+
+        # Valid: night_date=2026-12-18 evaluated at 2026-12-17 17:59 IST (< 18:00)
+        summary_ok = _make_summary(models, fetched_at=fetch_dt, data_mode="LIVE")
+        dec_ok = score_weather_summary(
+            summary_ok,
+            evaluated_at=datetime(2026, 12, 17, 17, 59, tzinfo=IST_TZ),
+        )
+        self.assertTrue(dec_ok["alert_eligible"])
+
+        # At/after night window start (18:00 IST) -> alert_eligible MUST be False
+        dec_after_start = score_weather_summary(
+            summary_ok,
+            evaluated_at=datetime(2026, 12, 17, 18, 0, tzinfo=IST_TZ),
+        )
+        self.assertEqual(dec_after_start["decision_status"], "OK")
+        self.assertFalse(dec_after_start["alert_eligible"])
+
+        # Mismatched night_date (e.g., 2026-12-19 when IST date is 2026-12-17) -> alert_eligible False
+        summary_future_night = dict(summary_ok, night_date="2026-12-19")
+        dec_future_night = score_weather_summary(
+            summary_future_night,
+            evaluated_at=datetime(2026, 12, 17, 15, 30, tzinfo=IST_TZ),
+        )
+        self.assertFalse(dec_future_night["alert_eligible"])
+
+        # Past night_date (2026-12-17 evaluated on 2026-12-17) -> alert_eligible False
+        summary_past_night = dict(summary_ok, night_date="2026-12-17")
+        dec_past_night = score_weather_summary(
+            summary_past_night,
+            evaluated_at=datetime(2026, 12, 17, 15, 30, tzinfo=IST_TZ),
+        )
+        self.assertFalse(dec_past_night["alert_eligible"])
+
 
 if __name__ == "__main__":
     unittest.main()

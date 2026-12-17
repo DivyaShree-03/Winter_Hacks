@@ -109,7 +109,7 @@ def load_summary_from_snapshot(snapshot_path: Path) -> dict[str, Any]:
     if record.get("error"):
         summary["data_status"] = "unavailable"
         summary["error"] = str(record["error"])
-    summary["data_mode"] = record.get("data_mode") or "TEST"
+    summary["data_mode"] = record.get("data_mode")
     summary["snapshot_path"] = str(snapshot_path)
     return summary
 
