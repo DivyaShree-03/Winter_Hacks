@@ -46,3 +46,10 @@
 - Hardened `backend/handlers/api_handler.py` to mark malformed or future `fetched_at` timestamps `UNAVAILABLE` with top-level `status: "error"` and stale decisions as `status: "stale"`.
 - Added regression tests covering all 8 reliability fixes in `backend/tests/test_aws_handlers.py`.
 - Added pre-push Gate 4A fixes: granted scoped `dynamodb:GetItem` on `ForecastsTable` and `DecisionsTable` in `FetchForecastRole` (`template.yaml`), allowed genuinely newer validly timestamped `UNAVAILABLE` forecast records to supersede older decisions while blocking missing/malformed/future/older overwrites (`backend/handlers/score_handler.py`), and added regression tests for both.
+
+## 2026-12-17 — Gate 4B: controlled AWS deployment and cloud smoke test
+- Deployed staged SAM build (`.aws-sam/build/template.yaml`, from Gate 4A commit `add698b`) to CloudFormation stack `pala-dev` in `ap-southeast-2` via reviewed change set with `CAPABILITY_IAM`, rollback protection enabled, and `SchedulerState=DISABLED`.
+- Verified `CREATE_COMPLETE` across 3 DynamoDB tables (`pala-dev-locations`, `pala-dev-forecasts`, `pala-dev-decisions`, `PAY_PER_REQUEST`), 3 Python 3.12 Lambdas (`pala-dev-fetch-forecast`, `pala-dev-score-forecast`, `pala-dev-read-api`), 3 CloudWatch LogGroups (`RetentionInDays=7`), 4 IAM roles, and `pala-dev-morning-fetch-0900-ist` (`State=DISABLED`, `cron(0 9 * * ? *)`, `Asia/Kolkata`).
+- Seeded the 6 unverified demonstration locations idempotently into `pala-dev-locations`.
+- Executed live Open-Meteo `TEST` pipeline smoke test (`run_id=gate4b-smoke-20261217T2211IST`, `night_date=2026-12-18`, `logical_run_at=2026-12-17T22:11:00+05:30`): persisted 6 `ForecastsTable` records (`issuance_time=null`), asynchronously invoked `pala-dev-score-forecast`, and wrote 6 `TEST#2026-12-18` decisions (`alert_eligible=False`).
+- Verified duplicate protection (`persisted_count=0`, `duplicate_count=6`, `score_invoked=false` on repeat invoke), direct read-only API Lambda routes (`/health`, `/locations`, `/decisions`, `/location/fatehpur-sikar` with `LIVE` returning `pending` isolated from `TEST`), and CloudWatch logs with 0 errors across all 3 functions.
