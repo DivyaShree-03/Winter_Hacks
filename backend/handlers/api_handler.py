@@ -49,30 +49,55 @@ def _extract_method_and_path(event: dict[str, Any]) -> tuple[str, str, dict[str,
     return method, path, {str(k): str(v) for k, v in query.items() if v is not None}
 
 
+def _mark_unavailable(decision: dict[str, Any], reason: str) -> dict[str, Any]:
+    updated = dict(decision)
+    updated["decision_status"] = "UNAVAILABLE"
+    updated["risk_band"] = "UNAVAILABLE"
+    updated["score"] = None
+    updated["alert_eligible"] = False
+    updated["advisory"] = (
+        "Forecast data is currently unavailable; do not treat as low risk. "
+        "Check official local guidance."
+    )
+    reasons = list(updated.get("reasons") or [])
+    if reason not in reasons:
+        reasons.insert(0, reason)
+    updated["reasons"] = reasons
+    return updated
+
+
 def _apply_live_read_freshness(
     decision: dict[str, Any],
     *,
     now_ist: datetime,
     data_mode: str,
 ) -> dict[str, Any]:
-    """Ensure stale persisted LIVE decisions never masquerade as fresh or low risk on read."""
-    if data_mode != "LIVE":
+    """Enforce read-time freshness and reject malformed or future forecast timestamps."""
+    if data_mode == "REPLAY":
         return decision
-    if decision.get("decision_status") in ("STALE", "UNAVAILABLE"):
+    if decision.get("decision_status") == "UNAVAILABLE":
         return decision
+
     raw_fetched = decision.get("fetched_at")
+    if not isinstance(raw_fetched, str) or not raw_fetched.strip():
+        return _mark_unavailable(decision, "Missing fetch timestamp (fetched_at) on persisted decision.")
+
     try:
-        fetched_ist = parse_iso_timestamp_ist(str(raw_fetched or ""), require_explicit_tz=True)
-    except ValueError:
-        updated = dict(decision)
-        updated["decision_status"] = "UNAVAILABLE"
-        updated["risk_band"] = "UNAVAILABLE"
-        updated["score"] = None
-        updated["alert_eligible"] = False
-        return updated
+        fetched_ist = parse_iso_timestamp_ist(raw_fetched, require_explicit_tz=True)
+    except ValueError as exc:
+        return _mark_unavailable(decision, f"Malformed fetch timestamp '{raw_fetched}': {exc}")
 
     age_seconds = (now_ist - fetched_ist).total_seconds()
-    if age_seconds > DEFAULT_SCORING_CONFIG.max_age_seconds:
+    if age_seconds < 0:
+        return _mark_unavailable(
+            decision,
+            f"Future fetch timestamp ({fetched_ist.isoformat()}) relative to read time ({now_ist.isoformat()}).",
+        )
+
+    if data_mode == "LIVE" and (
+        decision.get("decision_status") == "STALE"
+        or age_seconds > DEFAULT_SCORING_CONFIG.max_age_seconds
+    ):
         updated = dict(decision)
         updated["decision_status"] = "STALE"
         updated["risk_band"] = "STALE"
@@ -106,6 +131,16 @@ def _public_decision_card(decision: dict[str, Any]) -> dict[str, Any]:
         "fetched_at": decision.get("fetched_at"),
         "evaluated_at": decision.get("evaluated_at"),
     }
+
+
+def _aggregate_read_status(cards: list[dict[str, Any]]) -> str:
+    if not cards:
+        return "pending"
+    if any(c["decision_status"] == "STALE" for c in cards):
+        return "stale"
+    if all(c["decision_status"] == "UNAVAILABLE" for c in cards):
+        return "error"
+    return "ok"
 
 
 def handle_api(
@@ -175,22 +210,13 @@ def handle_api(
             )
             for d in decisions_raw
         ]
-        if not decisions:
-            overall_status = "pending"
-        elif any(d["decision_status"] == "STALE" for d in decisions):
-            overall_status = "stale"
-        elif all(d["decision_status"] == "UNAVAILABLE" for d in decisions):
-            overall_status = "error"
-        else:
-            overall_status = "ok"
-
         return _json_response(
             200,
             {
                 "night_date": night_date.isoformat(),
                 "mode": raw_mode,
                 "generated_at": now_ist.isoformat(),
-                "status": overall_status,
+                "status": _aggregate_read_status(decisions),
                 "decisions": decisions,
             },
         )
@@ -221,13 +247,14 @@ def handle_api(
         checked = _public_decision_card(
             _apply_live_read_freshness(dec, now_ist=now_ist, data_mode=raw_mode)
         )
+        single_status = _aggregate_read_status([checked])
         return _json_response(
             200,
             {
                 "night_date": night_date.isoformat(),
                 "mode": raw_mode,
                 "generated_at": now_ist.isoformat(),
-                "status": "stale" if checked["decision_status"] == "STALE" else "ok",
+                "status": single_status,
                 "decision": checked,
             },
         )

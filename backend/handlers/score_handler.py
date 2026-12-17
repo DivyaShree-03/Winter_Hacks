@@ -6,13 +6,11 @@ from datetime import datetime
 import os
 from typing import Any, Callable
 
-from backend.aws.dynamo import DynamoPersistenceStore, PersistenceStore, utc_version_stamp
+from backend.aws.dynamo import ALLOWED_MODES, DynamoPersistenceStore, PersistenceStore, utc_version_stamp
 from backend.common.replay import score_replay_summary
 from backend.common.scoring import score_weather_summary
 from backend.common.settings import IST_TZ, REQUESTED_MODELS
 from backend.common.weather import parse_iso_date, parse_iso_timestamp_ist
-
-ALLOWED_MODES = frozenset({"LIVE", "TEST", "REPLAY"})
 
 
 def _default_store_from_env() -> DynamoPersistenceStore:
@@ -23,16 +21,34 @@ def _default_store_from_env() -> DynamoPersistenceStore:
     )
 
 
-def _decision_version_for_summary(summary: dict[str, Any], fallback_dt: datetime) -> str:
-    """Derive monotonic UTC version stamp from forecast fetch time so older retries cannot overwrite newer runs."""
+def _decision_version_for_summary(
+    *,
+    summary: dict[str, Any],
+    logical_run_at: datetime | None,
+    fallback_dt: datetime,
+) -> tuple[str, bool]:
+    """Compute monotonic UTC version stamp and whether overwriting a newer/existing decision is allowed.
+
+    Ordering uses logical_run_at first when supplied (so late retries of an older logical
+    run never overwrite a newer logical run), followed by forecast fetch time.
+    Missing/malformed summaries without a valid fetch time never overwrite existing decisions.
+    """
     raw_fetched = summary.get("fetched_at") or summary.get("retrieved_at")
+    fetched_stamp: str | None = None
     if isinstance(raw_fetched, str) and raw_fetched.strip():
         try:
-            dt = parse_iso_timestamp_ist(raw_fetched, require_explicit_tz=True)
-            return utc_version_stamp(dt)
+            fetched_dt = parse_iso_timestamp_ist(raw_fetched, require_explicit_tz=True)
+            fetched_stamp = utc_version_stamp(fetched_dt)
         except ValueError:
-            pass
-    return utc_version_stamp(fallback_dt)
+            fetched_stamp = None
+
+    if fetched_stamp is None:
+        base_stamp = utc_version_stamp(logical_run_at) if logical_run_at is not None else utc_version_stamp(fallback_dt)
+        return f"{base_stamp}|missing_fetch", False
+
+    if logical_run_at is not None:
+        return f"{utc_version_stamp(logical_run_at)}|{fetched_stamp}", True
+    return f"{fetched_stamp}|{fetched_stamp}", True
 
 
 def handle_score(
@@ -42,7 +58,7 @@ def handle_score(
     store: PersistenceStore | None = None,
     now_fn: Callable[[], datetime] = lambda: datetime.now(IST_TZ),
 ) -> dict[str, Any]:
-    """Read persisted forecast snapshots for (night_date, run_id) and persist decisions."""
+    """Read persisted forecast snapshots for (night_date, mode, run_id) and persist decisions."""
     if not isinstance(event, dict):
         raise ValueError("Score event must be a JSON object with explicit night_date and run_id.")
 
@@ -58,6 +74,13 @@ def handle_score(
     mode = str(event.get("mode") or "LIVE").strip().upper()
     if mode not in ALLOWED_MODES:
         raise ValueError(f"Unsupported mode {mode!r}. Expected one of {sorted(ALLOWED_MODES)}.")
+
+    raw_logical = event.get("logical_run_at")
+    logical_run_at: datetime | None = (
+        parse_iso_timestamp_ist(str(raw_logical), require_explicit_tz=True)
+        if isinstance(raw_logical, str) and raw_logical.strip()
+        else None
+    )
 
     eval_dt = now_fn()
     if eval_dt.tzinfo is None or eval_dt.utcoffset() is None:
@@ -80,8 +103,10 @@ def handle_score(
         summary = active_store.get_forecast(
             location_id=loc.id,
             night_date=night_date.isoformat(),
+            mode=mode,
             run_id=run_id,
         )
+        missing_record = summary is None
         if summary is None:
             summary = {
                 "location_id": loc.id,
@@ -89,8 +114,8 @@ def handle_score(
                 "night_date": night_date.isoformat(),
                 "data_mode": mode,
                 "data_status": "unavailable",
-                "fetched_at": eval_dt.isoformat(),
-                "error": f"missing_forecast_record:{night_date.isoformat()}#{run_id}",
+                "fetched_at": None,  # Never synthesize a fresh fetch timestamp for missing records.
+                "error": f"missing_forecast_record:{night_date.isoformat()}#{mode}#{run_id}",
                 "requested_models": list(REQUESTED_MODELS),
                 "available_models": [],
                 "models": {
@@ -98,17 +123,33 @@ def handle_score(
                     for mid in REQUESTED_MODELS
                 },
             }
+        else:
+            stored_mode = summary.get("data_mode")
+            if stored_mode != mode:
+                raise ValueError(
+                    f"Stored forecast data_mode {stored_mode!r} does not match event mode {mode!r} "
+                    f"for location '{loc.id}'."
+                )
 
-        if mode == "REPLAY" or summary.get("data_mode") == "REPLAY":
+        if mode == "REPLAY":
             decision = score_replay_summary(summary)
         else:
             decision = score_weather_summary(summary, evaluated_at=eval_dt, data_mode=mode)
 
-        version_stamp = _decision_version_for_summary(summary, eval_dt)
+        version_stamp, allow_overwrite = _decision_version_for_summary(
+            summary=summary,
+            logical_run_at=logical_run_at,
+            fallback_dt=eval_dt,
+        )
+        if missing_record or decision["decision_status"] == "UNAVAILABLE":
+            # Unavailable / missing records must never overwrite an existing decision.
+            allow_overwrite = False
+
         wrote = active_store.put_decision(
             run_id=run_id,
             decision_version=version_stamp,
             decision=decision,
+            allow_overwrite=allow_overwrite,
         )
         statuses[loc.id] = f"{decision['decision_status']}/{decision['risk_band']}"
         if wrote:

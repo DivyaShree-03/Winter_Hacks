@@ -36,3 +36,12 @@
 - Created AWS SAM template (`template.yaml`) with three on-demand DynamoDB tables (`LocationsTable`, `ForecastsTable`, `DecisionsTable`), three Python 3.12 Lambda functions (`FetchForecastFunction`, `ScoreForecastFunction`, `ReadDecisionsApiFunction`), 7-day CloudWatch LogGroups, least-privilege IAM roles, and an initially `DISABLED` EventBridge Scheduler (`cron(0 9 * * ? *)`, `Asia/Kolkata`). No public endpoints, Telegram, or subscriber/delivery tables added yet.
 - Implemented DynamoDB Decimal serialization and conditional persistence adapters (`backend/aws/dynamo.py`), Lambda handlers (`backend/handlers/fetch_handler.py`, `score_handler.py`, `api_handler.py`), and staged runtime SAM builder (`backend/tools/build_sam.py`) excluding tests, raw snapshots, and docs.
 - Added Gate 4A offline tests (`backend/tests/test_aws_handlers.py`); all 44 tests pass and `sam validate`, `sam validate --lint`, and staged `sam build` succeed locally.
+
+## 2026-12-17 — Gate 4A reliability hardening
+- Added fetch-to-score retry recovery in `backend/handlers/fetch_handler.py` (reads existing forecasts for `(location_id, night_date, mode, run_id)` before hitting Open-Meteo and re-invokes `ScoreForecastFunction` if any location lacks a decision for `run_id`).
+- Prevented missing or `UNAVAILABLE` forecast records in `backend/handlers/score_handler.py` from synthesizing `fetched_at` or overwriting existing/newer decisions (`allow_overwrite=False`).
+- Isolated `ForecastsTable` sort keys by mode (`night_date#mode#run_id`) in `backend/aws/dynamo.py`, enforced strongly consistent DynamoDB reads (`ConsistentRead=True`), and rejected mode mismatches across event and stored records.
+- Added stable logical run timestamps (`scheduled_time` / `<aws.scheduler.scheduled-time>` -> `logical_run_at`) across retries/hour boundaries so older logical runs never overwrite newer decisions.
+- Aligned `FetchForecastFunction` timeout in `template.yaml` to `320s` (exceeding the 6-location `288s` worst-case retry budget + DynamoDB overhead) and restricted `MorningFetchSchedulerRole` trust policy with `aws:SourceAccount` and `aws:SourceArn` (`:schedule-group/default`).
+- Hardened `backend/handlers/api_handler.py` to mark malformed or future `fetched_at` timestamps `UNAVAILABLE` with top-level `status: "error"` and stale decisions as `status: "stale"`.
+- Added regression tests covering all 8 reliability fixes in `backend/tests/test_aws_handlers.py`.

@@ -10,7 +10,7 @@ from typing import Any, Callable
 from backend.aws.dynamo import DynamoPersistenceStore, PersistenceStore, build_deterministic_run_id
 from backend.common.openmeteo import HttpGetFn, default_http_get, fetch_and_extract_location
 from backend.common.settings import IST_TZ
-from backend.common.weather import resolve_night_date
+from backend.common.weather import parse_iso_timestamp_ist, resolve_night_date
 
 InvokeScoreFn = Callable[[dict[str, Any]], None]
 
@@ -37,6 +37,15 @@ def _default_invoke_score(function_name: str) -> InvokeScoreFn:
     return _invoke
 
 
+def _resolve_logical_run_at(payload: dict[str, Any], fallback_now_ist: datetime) -> tuple[datetime, bool]:
+    """Extract stable logical run timestamp from scheduler/event payload when supplied."""
+    for key in ("logical_run_at", "scheduled_time", "time"):
+        raw = payload.get(key)
+        if isinstance(raw, str) and raw.strip() and not raw.strip().startswith("<"):
+            return parse_iso_timestamp_ist(raw.strip(), require_explicit_tz=True), True
+    return fallback_now_ist, False
+
+
 def handle_fetch(
     event: dict[str, Any] | None,
     _context: Any = None,
@@ -56,15 +65,17 @@ def handle_fetch(
     if now_ist.tzinfo is None or now_ist.utcoffset() is None:
         now_ist = now_ist.replace(tzinfo=IST_TZ)
 
+    logical_run_at, has_explicit_logical = _resolve_logical_run_at(payload, now_ist)
     night_date = resolve_night_date(
         night_date=payload.get("night_date"),
-        reference_dt=now_ist,
+        reference_dt=logical_run_at,
     )
     run_id = build_deterministic_run_id(
         mode=mode,
         night_date=night_date,
-        reference_dt=now_ist,
+        reference_dt=logical_run_at,
         explicit_run_id=payload.get("run_id") or payload.get("id"),
+        logical_run_at=logical_run_at if has_explicit_logical else None,
     )
 
     active_store = store or _default_store_from_env()
@@ -79,10 +90,22 @@ def handle_fetch(
         locations = all_locations
 
     persisted_locations: list[str] = []
-    duplicate_locations: list[str] = []
+    existing_locations: list[str] = []
     unavailable_locations: list[str] = []
 
     for loc in locations:
+        existing_summary = active_store.get_forecast(
+            location_id=loc.id,
+            night_date=night_date.isoformat(),
+            mode=mode,
+            run_id=run_id,
+        )
+        if existing_summary is not None:
+            existing_locations.append(loc.id)
+            if existing_summary.get("data_status") == "unavailable":
+                unavailable_locations.append(loc.id)
+            continue
+
         summary = fetch_and_extract_location(
             location=loc,
             night_date=night_date,
@@ -91,20 +114,34 @@ def handle_fetch(
             snapshot_dir=None,  # No local forecast file writes inside Lambda.
             data_mode=mode,
         )
-        wrote = active_store.put_forecast(run_id=run_id, summary=summary)
+        wrote = active_store.put_forecast(mode=mode, run_id=run_id, summary=summary)
         if wrote:
             persisted_locations.append(loc.id)
         else:
-            duplicate_locations.append(loc.id)
+            existing_locations.append(loc.id)
         if summary.get("data_status") == "unavailable":
             unavailable_locations.append(loc.id)
 
+    # Retry recovery: invoke scoring if forecasts were persisted now OR if prior forecasts lack a decision for this run_id.
+    needs_scoring = bool(persisted_locations) or bool(payload.get("force_score"))
+    if not needs_scoring and existing_locations:
+        for loc in locations:
+            dec_record = active_store.get_decision_record(
+                night_date=night_date.isoformat(),
+                location_id=loc.id,
+                data_mode=mode,
+            )
+            if dec_record is None or dec_record.get("run_id") != run_id:
+                needs_scoring = True
+                break
+
     score_invoked = False
-    if persisted_locations or payload.get("force_score"):
+    if needs_scoring:
         score_payload = {
             "night_date": night_date.isoformat(),
             "mode": mode,
             "run_id": run_id,
+            "logical_run_at": logical_run_at.isoformat(),
             "location_ids": [loc.id for loc in locations],
         }
         invoker = invoke_score
@@ -121,11 +158,12 @@ def handle_fetch(
         "night_date": night_date.isoformat(),
         "mode": mode,
         "run_id": run_id,
+        "logical_run_at": logical_run_at.isoformat(),
         "persisted_count": len(persisted_locations),
-        "duplicate_count": len(duplicate_locations),
+        "duplicate_count": len(existing_locations),
         "unavailable_count": len(unavailable_locations),
         "persisted_locations": persisted_locations,
-        "duplicate_locations": duplicate_locations,
+        "duplicate_locations": existing_locations,
         "unavailable_locations": unavailable_locations,
         "score_invoked": score_invoked,
     }

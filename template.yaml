@@ -177,7 +177,7 @@ Resources:
       FunctionName: !Sub "${AWS::StackName}-fetch-forecast"
       CodeUri: .
       Handler: backend.handlers.fetch_handler.lambda_handler
-      Timeout: 60
+      Timeout: 320
       Role: !GetAtt FetchForecastRole.Arn
       Environment:
         Variables:
@@ -234,6 +234,10 @@ Resources:
             Principal:
               Service: scheduler.amazonaws.com
             Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref "AWS::AccountId"
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule-group/default"
       Policies:
         - PolicyName: InvokeFetchLambdaOnly
           PolicyDocument:
@@ -248,6 +252,7 @@ Resources:
     Type: AWS::Scheduler::Schedule
     Properties:
       Name: !Sub "${AWS::StackName}-morning-fetch-0900-ist"
+      GroupName: default
       Description: Trigger Pala Open-Meteo fetch at 09:00 IST daily (starts DISABLED until smoke test passes).
       ScheduleExpression: "cron(0 9 * * ? *)"
       ScheduleExpressionTimezone: "Asia/Kolkata"
@@ -257,7 +262,7 @@ Resources:
       Target:
         Arn: !GetAtt FetchForecastFunction.Arn
         RoleArn: !GetAtt MorningFetchSchedulerRole.Arn
-        Input: '{"mode": "LIVE"}'
+        Input: '{"mode": "LIVE", "scheduled_time": "<aws.scheduler.scheduled-time>"}'
         RetryPolicy:
           MaximumRetryAttempts: 2
           MaximumEventAgeInSeconds: 1800
