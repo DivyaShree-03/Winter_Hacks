@@ -1,0 +1,2 @@
+# Pala runtime uses Python 3.12 standard library and AWS Lambda's pre-installed boto3.
+# No external pip packages required for Gate 4A.

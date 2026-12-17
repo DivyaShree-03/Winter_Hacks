@@ -1,0 +1,136 @@
+"""Lambda handler for fetching Open-Meteo forecasts and persisting snapshots to DynamoDB."""
+
+from __future__ import annotations
+
+from datetime import datetime
+import json
+import os
+from typing import Any, Callable
+
+from backend.aws.dynamo import DynamoPersistenceStore, PersistenceStore, build_deterministic_run_id
+from backend.common.openmeteo import HttpGetFn, default_http_get, fetch_and_extract_location
+from backend.common.settings import IST_TZ
+from backend.common.weather import resolve_night_date
+
+InvokeScoreFn = Callable[[dict[str, Any]], None]
+
+
+def _default_store_from_env() -> DynamoPersistenceStore:
+    return DynamoPersistenceStore(
+        locations_table_name=os.environ["LOCATIONS_TABLE"],
+        forecasts_table_name=os.environ["FORECASTS_TABLE"],
+        decisions_table_name=os.environ["DECISIONS_TABLE"],
+    )
+
+
+def _default_invoke_score(function_name: str) -> InvokeScoreFn:
+    def _invoke(payload: dict[str, Any]) -> None:
+        import boto3  # Imported lazily in Lambda runtime.
+
+        client = boto3.client("lambda")
+        client.invoke(
+            FunctionName=function_name,
+            InvocationType="Event",
+            Payload=json.dumps(payload).encode("utf-8"),
+        )
+
+    return _invoke
+
+
+def handle_fetch(
+    event: dict[str, Any] | None,
+    _context: Any = None,
+    *,
+    store: PersistenceStore | None = None,
+    http_get: HttpGetFn = default_http_get,
+    invoke_score: InvokeScoreFn | None = None,
+    now_fn: Callable[[], datetime] = lambda: datetime.now(IST_TZ),
+) -> dict[str, Any]:
+    """Fetch Open-Meteo forecasts without local disk writes and persist to ForecastsTable."""
+    payload = event if isinstance(event, dict) else {}
+    mode = str(payload.get("mode") or "LIVE").strip().upper()
+    if mode not in ("LIVE", "TEST"):
+        raise ValueError(f"Fetch handler only supports LIVE or TEST mode, got {mode!r}.")
+
+    now_ist = now_fn()
+    if now_ist.tzinfo is None or now_ist.utcoffset() is None:
+        now_ist = now_ist.replace(tzinfo=IST_TZ)
+
+    night_date = resolve_night_date(
+        night_date=payload.get("night_date"),
+        reference_dt=now_ist,
+    )
+    run_id = build_deterministic_run_id(
+        mode=mode,
+        night_date=night_date,
+        reference_dt=now_ist,
+        explicit_run_id=payload.get("run_id") or payload.get("id"),
+    )
+
+    active_store = store or _default_store_from_env()
+    all_locations = active_store.list_locations()
+    filter_ids = payload.get("location_ids")
+    if filter_ids is not None:
+        allowed = {str(item) for item in filter_ids}
+        locations = [loc for loc in all_locations if loc.id in allowed]
+        if not locations:
+            raise ValueError(f"No matching locations for filter: {sorted(allowed)}")
+    else:
+        locations = all_locations
+
+    persisted_locations: list[str] = []
+    duplicate_locations: list[str] = []
+    unavailable_locations: list[str] = []
+
+    for loc in locations:
+        summary = fetch_and_extract_location(
+            location=loc,
+            night_date=night_date,
+            http_get=http_get,
+            now_fn=now_fn,
+            snapshot_dir=None,  # No local forecast file writes inside Lambda.
+            data_mode=mode,
+        )
+        wrote = active_store.put_forecast(run_id=run_id, summary=summary)
+        if wrote:
+            persisted_locations.append(loc.id)
+        else:
+            duplicate_locations.append(loc.id)
+        if summary.get("data_status") == "unavailable":
+            unavailable_locations.append(loc.id)
+
+    score_invoked = False
+    if persisted_locations or payload.get("force_score"):
+        score_payload = {
+            "night_date": night_date.isoformat(),
+            "mode": mode,
+            "run_id": run_id,
+            "location_ids": [loc.id for loc in locations],
+        }
+        invoker = invoke_score
+        if invoker is None:
+            score_fn_name = os.environ.get("SCORE_FUNCTION_NAME", "").strip()
+            if score_fn_name:
+                invoker = _default_invoke_score(score_fn_name)
+        if invoker is not None:
+            invoker(score_payload)
+            score_invoked = True
+
+    return {
+        "status": "ok",
+        "night_date": night_date.isoformat(),
+        "mode": mode,
+        "run_id": run_id,
+        "persisted_count": len(persisted_locations),
+        "duplicate_count": len(duplicate_locations),
+        "unavailable_count": len(unavailable_locations),
+        "persisted_locations": persisted_locations,
+        "duplicate_locations": duplicate_locations,
+        "unavailable_locations": unavailable_locations,
+        "score_invoked": score_invoked,
+    }
+
+
+def lambda_handler(event: dict[str, Any] | None, context: Any) -> dict[str, Any]:
+    """AWS Lambda entrypoint."""
+    return handle_fetch(event, context)

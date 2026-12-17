@@ -1,0 +1,279 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Pala frost-risk decision-support backend (Gate 4A infrastructure preparation).
+  Includes Locations, Forecasts, and Decisions DynamoDB tables, three least-privilege
+  Python 3.12 Lambda functions, and an initially DISABLED 09:00 IST EventBridge Scheduler.
+  No public endpoints or Telegram resources are provisioned in Gate 4A.
+
+Parameters:
+  SchedulerState:
+    Type: String
+    Default: DISABLED
+    AllowedValues:
+      - DISABLED
+      - ENABLED
+    Description: Keep DISABLED until deployed pipeline smoke test succeeds.
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures:
+      - x86_64
+    MemorySize: 256
+    Environment:
+      Variables:
+        LOCATIONS_TABLE: !Ref LocationsTable
+        FORECASTS_TABLE: !Ref ForecastsTable
+        DECISIONS_TABLE: !Ref DecisionsTable
+
+Resources:
+  LocationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-locations"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: location_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: location_id
+          KeyType: HASH
+
+  ForecastsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-forecasts"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: location_id
+          AttributeType: S
+        - AttributeName: night_date_run_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: location_id
+          KeyType: HASH
+        - AttributeName: night_date_run_id
+          KeyType: RANGE
+
+  DecisionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-decisions"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: night_date
+          AttributeType: S
+        - AttributeName: location_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: night_date
+          KeyType: HASH
+        - AttributeName: location_id
+          KeyType: RANGE
+
+  FetchForecastLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-fetch-forecast"
+      RetentionInDays: 7
+
+  ScoreForecastLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-score-forecast"
+      RetentionInDays: 7
+
+  ReadDecisionsApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-read-api"
+      RetentionInDays: 7
+
+  ScoreForecastRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ScoreForecastLeastPrivilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:Scan
+                  - dynamodb:GetItem
+                Resource: !GetAtt LocationsTable.Arn
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:Query
+                Resource: !GetAtt ForecastsTable.Arn
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                Resource: !GetAtt DecisionsTable.Arn
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt ScoreForecastLogGroup.Arn
+
+  ScoreForecastFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: ScoreForecastLogGroup
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-score-forecast"
+      CodeUri: .
+      Handler: backend.handlers.score_handler.lambda_handler
+      Timeout: 30
+      Role: !GetAtt ScoreForecastRole.Arn
+
+  FetchForecastRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: FetchForecastLeastPrivilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:Scan
+                  - dynamodb:GetItem
+                Resource: !GetAtt LocationsTable.Arn
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                Resource: !GetAtt ForecastsTable.Arn
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource: !GetAtt ScoreForecastFunction.Arn
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt FetchForecastLogGroup.Arn
+
+  FetchForecastFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: FetchForecastLogGroup
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-fetch-forecast"
+      CodeUri: .
+      Handler: backend.handlers.fetch_handler.lambda_handler
+      Timeout: 60
+      Role: !GetAtt FetchForecastRole.Arn
+      Environment:
+        Variables:
+          SCORE_FUNCTION_NAME: !Ref ScoreForecastFunction
+
+  ReadDecisionsApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ReadDecisionsApiLeastPrivilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:Scan
+                  - dynamodb:GetItem
+                Resource: !GetAtt LocationsTable.Arn
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:Query
+                Resource: !GetAtt DecisionsTable.Arn
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt ReadDecisionsApiLogGroup.Arn
+
+  ReadDecisionsApiFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: ReadDecisionsApiLogGroup
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-read-api"
+      CodeUri: .
+      Handler: backend.handlers.api_handler.lambda_handler
+      Timeout: 15
+      Role: !GetAtt ReadDecisionsApiRole.Arn
+
+  MorningFetchSchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokeFetchLambdaOnly
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource: !GetAtt FetchForecastFunction.Arn
+
+  MorningFetchSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "${AWS::StackName}-morning-fetch-0900-ist"
+      Description: Trigger Pala Open-Meteo fetch at 09:00 IST daily (starts DISABLED until smoke test passes).
+      ScheduleExpression: "cron(0 9 * * ? *)"
+      ScheduleExpressionTimezone: "Asia/Kolkata"
+      State: !Ref SchedulerState
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !GetAtt FetchForecastFunction.Arn
+        RoleArn: !GetAtt MorningFetchSchedulerRole.Arn
+        Input: '{"mode": "LIVE"}'
+        RetryPolicy:
+          MaximumRetryAttempts: 2
+          MaximumEventAgeInSeconds: 1800
+
+Outputs:
+  LocationsTableName:
+    Value: !Ref LocationsTable
+  ForecastsTableName:
+    Value: !Ref ForecastsTable
+  DecisionsTableName:
+    Value: !Ref DecisionsTable
+  FetchForecastFunctionName:
+    Value: !Ref FetchForecastFunction
+  ScoreForecastFunctionName:
+    Value: !Ref ScoreForecastFunction
+  ReadDecisionsApiFunctionName:
+    Value: !Ref ReadDecisionsApiFunction
+  MorningFetchScheduleName:
+    Value: !Ref MorningFetchSchedule
