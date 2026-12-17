@@ -56,6 +56,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Output structured JSON instead of text summary.",
     )
+    parser.add_argument(
+        "--data-mode",
+        choices=("LIVE", "TEST", "REPLAY"),
+        default="LIVE",
+        help="Provenance label for snapshot metadata (default: LIVE).",
+    )
     return parser
 
 
@@ -123,6 +129,8 @@ def run_cli(
         models = tuple(m.strip() for m in args.models.split(",") if m.strip())
         if not models:
             raise ValueError("At least one model ID must be provided.")
+        if len(set(models)) != len(models):
+            raise ValueError(f"Duplicate model IDs are not allowed: {list(models)}")
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
@@ -134,6 +142,7 @@ def run_cli(
             models=models,
             http_get=http_get,
             snapshot_dir=args.snapshot_dir,
+            data_mode=args.data_mode,
         )
         for loc in locations
     ]

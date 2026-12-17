@@ -223,11 +223,14 @@ class TestGate1WeatherIngestion(unittest.TestCase):
                 max_retries=0,
                 snapshot_dir=Path(tmp),
                 now_fn=lambda: datetime(2026, 12, 17, 9, 5, tzinfo=IST_TZ),
+                data_mode="TEST",
             )
             self.assertEqual(summary["data_status"], "unavailable")
             self.assertEqual(summary["available_models"], [])
             self.assertIn("Malformed JSON", summary["error"])
-            self.assertTrue(Path(summary["snapshot_path"]).exists())
+            snap_path = Path(summary["snapshot_path"])
+            self.assertTrue(snap_path.exists())
+            self.assertTrue(snap_path.name.startswith("TEST_"))
 
     def test_w09_bounded_timeout_and_transient_retry_without_network(self) -> None:
         loc = get_location_by_id("fatehpur-sikar")
@@ -308,7 +311,16 @@ class TestGate1WeatherIngestion(unittest.TestCase):
             stdout = io.StringIO()
             with patch("sys.stdout", stdout):
                 rc = run_cli(
-                    ["--all", "--date", "2026-12-18", "--snapshot-dir", tmp, "--json"],
+                    [
+                        "--all",
+                        "--date",
+                        "2026-12-18",
+                        "--snapshot-dir",
+                        tmp,
+                        "--data-mode",
+                        "TEST",
+                        "--json",
+                    ],
                     http_get=mock_http_get,
                 )
             self.assertEqual(rc, 0)
@@ -317,11 +329,13 @@ class TestGate1WeatherIngestion(unittest.TestCase):
             parsed = json.loads(stdout.getvalue())
             self.assertEqual(len(parsed), 6)
             for item in parsed:
+                self.assertEqual(item["data_mode"], "TEST")
                 self.assertEqual(item["request_params"]["temperature_unit"], "celsius")
                 self.assertEqual(item["request_params"]["wind_speed_unit"], "kmh")
                 self.assertEqual(item["request_params"]["timezone"], "Asia/Kolkata")
                 snap = Path(item["snapshot_path"])
                 self.assertTrue(snap.exists())
+                self.assertTrue(snap.name.startswith("TEST_"))
 
     def test_w11_provenance_unknown_issuance_not_equal_to_fetched_at(self) -> None:
         payload = _load_synthetic_fixture()
@@ -362,6 +376,54 @@ class TestGate1WeatherIngestion(unittest.TestCase):
         self.assertEqual(rc_date, 2)
         self.assertFalse(called["flag"])
         self.assertIn("Invalid", err_buf2.getvalue())
+
+    def test_w13_hardening_duplicate_models_and_unique_snapshot_names(self) -> None:
+        payload = _load_synthetic_fixture()
+        fetched_at = datetime(2026, 12, 17, 9, 0, tzinfo=IST_TZ)
+        with self.assertRaises(ValueError):
+            extract_night_forecast(
+                payload=payload,
+                location_id="fatehpur-sikar",
+                location_label="Fatehpur",
+                night_date=date(2026, 12, 18),
+                fetched_at=fetched_at,
+                requested_models=("jma_seamless", "jma_seamless"),
+            )
+
+        err_buf = io.StringIO()
+        with patch("sys.stderr", err_buf):
+            rc_dup = run_cli(
+                ["--location", "fatehpur-sikar", "--models", "jma_seamless,jma_seamless"],
+                http_get=lambda _u, _t: (200, "{}"),
+            )
+        self.assertEqual(rc_dup, 2)
+        self.assertIn("Duplicate", err_buf.getvalue())
+
+        loc = get_location_by_id("fatehpur-sikar")
+        payload_json = json.dumps(payload)
+        with tempfile.TemporaryDirectory() as tmp:
+            s1 = fetch_and_extract_location(
+                location=loc,
+                night_date=date(2026, 12, 18),
+                models=("jma_seamless", "ecmwf_ifs025"),
+                http_get=lambda _u, _t: (200, payload_json),
+                now_fn=lambda: fetched_at,
+                snapshot_dir=Path(tmp),
+                data_mode="TEST",
+            )
+            s2 = fetch_and_extract_location(
+                location=loc,
+                night_date=date(2026, 12, 18),
+                models=("jma_seamless", "ecmwf_ifs025"),
+                http_get=lambda _u, _t: (200, payload_json),
+                now_fn=lambda: fetched_at,
+                snapshot_dir=Path(tmp),
+                data_mode="TEST",
+            )
+            self.assertNotEqual(s1["snapshot_path"], s2["snapshot_path"])
+            self.assertTrue(Path(s1["snapshot_path"]).exists())
+            self.assertTrue(Path(s2["snapshot_path"]).exists())
+            self.assertTrue(Path(s1["snapshot_path"]).name.startswith("TEST_"))
 
 
 if __name__ == "__main__":

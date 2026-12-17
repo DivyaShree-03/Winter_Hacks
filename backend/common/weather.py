@@ -296,6 +296,11 @@ def extract_night_forecast(
     issuance_time: datetime | None = None,
 ) -> dict[str, Any]:
     """Validate an Open-Meteo Forecast payload and extract night-time features per model."""
+    if not requested_models:
+        raise ValueError("requested_models must not be empty.")
+    if len(set(requested_models)) != len(requested_models):
+        raise ValueError(f"Duplicate model IDs are not allowed: {list(requested_models)}")
+
     if fetched_at.tzinfo is None or fetched_at.utcoffset() is None:
         raise ValueError("fetched_at must be timezone-aware.")
     fetched_at_iso = fetched_at.astimezone(IST_TZ).isoformat()

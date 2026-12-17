@@ -72,6 +72,10 @@ def build_forecast_request(
     base_url: str = OPENMETEO_FORECAST_URL,
 ) -> OpenMeteoRequest:
     """Build deterministic Open-Meteo Forecast API URL and parameters for night_date."""
+    if not models:
+        raise ValueError("At least one model ID is required.")
+    if len(set(models)) != len(models):
+        raise ValueError(f"Duplicate model IDs are not allowed: {list(models)}")
     evening_date = night_date - timedelta(days=1)
     params = {
         "latitude": f"{location.lat:.5f}",
@@ -149,10 +153,18 @@ def write_forecast_snapshot(
     data_mode: str = "LIVE",
 ) -> Path:
     """Persist raw Open-Meteo response snapshot and provenance metadata locally."""
+    if data_mode not in ("LIVE", "TEST", "REPLAY"):
+        raise ValueError(f"Invalid data_mode '{data_mode}'. Expected LIVE, TEST, or REPLAY.")
     target_dir = snapshot_dir / night_date.isoformat()
     target_dir.mkdir(parents=True, exist_ok=True)
-    ts_slug = fetched_at.astimezone(IST_TZ).strftime("%Y%m%dT%H%M%S%z")
-    snapshot_path = target_dir / f"{location.id}_{ts_slug}.json"
+    ts_slug = fetched_at.astimezone(IST_TZ).strftime("%Y%m%dT%H%M%S_%f%z")
+    mode_prefix = "TEST_" if data_mode == "TEST" else ("REPLAY_" if data_mode == "REPLAY" else "")
+    base_name = f"{mode_prefix}{location.id}_{ts_slug}"
+    snapshot_path = target_dir / f"{base_name}.json"
+    suffix = 1
+    while snapshot_path.exists():
+        snapshot_path = target_dir / f"{base_name}_{suffix}.json"
+        suffix += 1
     record = {
         "data_mode": data_mode,
         "source": SOURCE_NAME,
