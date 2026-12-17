@@ -85,6 +85,11 @@ def decision_partition_key(night_date: str, data_mode: str) -> str:
     raise ValueError(f"Unsupported data_mode for decision key: {data_mode!r}")
 
 
+def delivery_partition_key(night_date: str, location_id: str) -> str:
+    """Build DeliveriesTable partition key: night_date#location_id."""
+    return f"{night_date}#{location_id}"
+
+
 class PersistenceStore(Protocol):
     """Protocol for DynamoDB persistence adapters (injectable for offline tests)."""
 
@@ -126,6 +131,41 @@ class PersistenceStore(Protocol):
         night_date: str,
         data_mode: str = "LIVE",
     ) -> list[dict[str, Any]]: ...
+    def get_subscriber(self, chat_id: str) -> dict[str, Any] | None: ...
+    def put_subscriber(self, subscriber: dict[str, Any]) -> None: ...
+    def disable_subscriber(self, chat_id: str, *, disabled_at: str, reason: str) -> None: ...
+    def list_enabled_subscribers_for_location(self, location_id: str) -> list[dict[str, Any]]: ...
+    def claim_webhook_update(self, update_id: int, *, received_at: str) -> bool: ...
+    def claim_delivery_attempt(
+        self,
+        *,
+        night_date: str,
+        location_id: str,
+        chat_id: str,
+        run_id: str,
+        now_iso: str,
+        lease_expires_at: str,
+        max_attempts: int = 3,
+    ) -> tuple[bool, str]: ...
+    def finalize_delivery_attempt(
+        self,
+        *,
+        night_date: str,
+        location_id: str,
+        chat_id: str,
+        status: str,
+        now_iso: str,
+        run_id: str,
+        message_id: int | None = None,
+        error: str | None = None,
+    ) -> None: ...
+    def get_delivery_record(
+        self,
+        *,
+        night_date: str,
+        location_id: str,
+        chat_id: str,
+    ) -> dict[str, Any] | None: ...
 
 
 class DynamoPersistenceStore:
@@ -137,6 +177,8 @@ class DynamoPersistenceStore:
         locations_table_name: str,
         forecasts_table_name: str,
         decisions_table_name: str,
+        subscribers_table_name: str | None = None,
+        deliveries_table_name: str | None = None,
         dynamodb_resource: Any | None = None,
     ) -> None:
         if dynamodb_resource is None:
@@ -146,6 +188,16 @@ class DynamoPersistenceStore:
         self._locations = dynamodb_resource.Table(locations_table_name)
         self._forecasts = dynamodb_resource.Table(forecasts_table_name)
         self._decisions = dynamodb_resource.Table(decisions_table_name)
+        self._subscribers = (
+            dynamodb_resource.Table(subscribers_table_name)
+            if subscribers_table_name
+            else None
+        )
+        self._deliveries = (
+            dynamodb_resource.Table(deliveries_table_name)
+            if deliveries_table_name
+            else None
+        )
 
     def list_locations(self) -> list[Location]:
         """Load locations from LocationsTable, falling back to seeded locations.json if empty."""
@@ -339,6 +391,230 @@ class DynamoPersistenceStore:
             for item in resp.get("Items", [])
             if item.get("decision") is not None
         ]
+
+    def _require_subscribers(self) -> Any:
+        if self._subscribers is None:
+            raise RuntimeError("SUBSCRIBERS_TABLE is not configured on DynamoPersistenceStore.")
+        return self._subscribers
+
+    def _require_deliveries(self) -> Any:
+        if self._deliveries is None:
+            raise RuntimeError("DELIVERIES_TABLE is not configured on DynamoPersistenceStore.")
+        return self._deliveries
+
+    def get_subscriber(self, chat_id: str) -> dict[str, Any] | None:
+        """Read subscriber record using strongly consistent read."""
+        table = self._require_subscribers()
+        resp = table.get_item(Key={"chat_id": str(chat_id)}, ConsistentRead=True)
+        item = resp.get("Item")
+        return from_dynamodb_value(item) if item is not None else None
+
+    def put_subscriber(self, subscriber: dict[str, Any]) -> None:
+        """Persist subscriber state; omit None location_id so sparse GSI stays clean."""
+        table = self._require_subscribers()
+        clean = {k: v for k, v in subscriber.items() if not (k == "location_id" and not v)}
+        clean["chat_id"] = str(clean["chat_id"])
+        table.put_item(Item=to_dynamodb_value(clean))
+
+    def disable_subscriber(self, chat_id: str, *, disabled_at: str, reason: str) -> None:
+        """Immediately disable a subscriber (used on /stop or Telegram 403)."""
+        existing = self.get_subscriber(str(chat_id)) or {"chat_id": str(chat_id), "chat_type": "private"}
+        updated = dict(existing)
+        updated["enabled"] = False
+        if reason == "user_stop":
+            updated["consent_given"] = False
+        updated["opted_out_at"] = disabled_at
+        updated["disabled_reason"] = reason
+        updated["updated_at"] = disabled_at
+        self.put_subscriber(updated)
+
+    def list_enabled_subscribers_for_location(self, location_id: str) -> list[dict[str, Any]]:
+        """Query subscribers GSI by-location and filter to enabled consenting private chats."""
+        from boto3.dynamodb.conditions import Key  # Imported lazily.
+
+        table = self._require_subscribers()
+        resp = table.query(
+            IndexName="by-location",
+            KeyConditionExpression=Key("location_id").eq(location_id),
+        )
+        subscribers: list[dict[str, Any]] = []
+        for raw in resp.get("Items", []):
+            item = from_dynamodb_value(raw)
+            if item.get("enabled") is True and item.get("consent_given") is True:
+                subscribers.append(item)
+        return sorted(subscribers, key=lambda row: str(row["chat_id"]))
+
+    def claim_webhook_update(self, update_id: int, *, received_at: str) -> bool:
+        """Conditionally claim a Telegram update_id to prevent duplicate webhook processing."""
+        table = self._require_deliveries()
+        item = to_dynamodb_value(
+            {
+                "night_date_location_id": "WEBHOOK_UPDATE",
+                "chat_id": str(update_id),
+                "update_id": int(update_id),
+                "received_at": received_at,
+            }
+        )
+        try:
+            table.put_item(
+                Item=item,
+                ConditionExpression=(
+                    "attribute_not_exists(night_date_location_id) AND attribute_not_exists(chat_id)"
+                ),
+            )
+            return True
+        except Exception as exc:
+            if _is_conditional_check_failed(exc):
+                return False
+            raise
+
+    def get_delivery_record(
+        self,
+        *,
+        night_date: str,
+        location_id: str,
+        chat_id: str,
+    ) -> dict[str, Any] | None:
+        """Read per-recipient delivery record with strong consistency."""
+        table = self._require_deliveries()
+        pk = delivery_partition_key(night_date, location_id)
+        resp = table.get_item(
+            Key={"night_date_location_id": pk, "chat_id": str(chat_id)},
+            ConsistentRead=True,
+        )
+        item = resp.get("Item")
+        return from_dynamodb_value(item) if item is not None else None
+
+    def claim_delivery_attempt(
+        self,
+        *,
+        night_date: str,
+        location_id: str,
+        chat_id: str,
+        run_id: str,
+        now_iso: str,
+        lease_expires_at: str,
+        max_attempts: int = 3,
+    ) -> tuple[bool, str]:
+        """Conditionally claim a per-recipient SENDING lease; hold expired SENDING as UNKNOWN."""
+        table = self._require_deliveries()
+        pk = delivery_partition_key(night_date, location_id)
+        cid = str(chat_id)
+        existing = self.get_delivery_record(night_date=night_date, location_id=location_id, chat_id=cid)
+
+        if existing is None:
+            item = to_dynamodb_value(
+                {
+                    "night_date_location_id": pk,
+                    "chat_id": cid,
+                    "night_date": night_date,
+                    "location_id": location_id,
+                    "run_id": run_id,
+                    "attempt_status": "SENDING",
+                    "attempt_count": 1,
+                    "lease_expires_at": lease_expires_at,
+                    "claimed_at": now_iso,
+                    "accepted_at": None,
+                    "telegram_message_id": None,
+                    "last_error": None,
+                    "updated_at": now_iso,
+                }
+            )
+            try:
+                table.put_item(
+                    Item=item,
+                    ConditionExpression=(
+                        "attribute_not_exists(night_date_location_id) AND attribute_not_exists(chat_id)"
+                    ),
+                )
+                return True, "claimed_new"
+            except Exception as exc:
+                if _is_conditional_check_failed(exc):
+                    return False, "concurrent_claim"
+                raise
+
+        status = str(existing.get("attempt_status") or "")
+        if status in ("SENT", "UNKNOWN", "PENDING"):
+            return False, f"already_{status.lower()}"
+
+        if status == "SENDING":
+            old_lease = str(existing.get("lease_expires_at") or "")
+            if old_lease > now_iso:
+                return False, "active_lease"
+            # Lease expired mid-send -> transition ambiguously to UNKNOWN and hold for review.
+            held_item = dict(existing)
+            held_item["attempt_status"] = "UNKNOWN"
+            held_item["lease_expires_at"] = None
+            held_item["last_error"] = "expired_sending_lease_held_for_review"
+            held_item["updated_at"] = now_iso
+            try:
+                table.put_item(
+                    Item=to_dynamodb_value(held_item),
+                    ConditionExpression="attempt_status = :sending AND lease_expires_at = :old_lease",
+                    ExpressionAttributeValues={":sending": "SENDING", ":old_lease": old_lease},
+                )
+            except Exception as exc:
+                if not _is_conditional_check_failed(exc):
+                    raise
+            return False, "expired_lease_held_unknown"
+
+        if status == "FAILED":
+            prev_attempts = int(existing.get("attempt_count") or 0)
+            if prev_attempts >= max_attempts:
+                return False, "max_attempts_exhausted"
+            retry_item = dict(existing)
+            retry_item["attempt_status"] = "SENDING"
+            retry_item["attempt_count"] = prev_attempts + 1
+            retry_item["run_id"] = run_id
+            retry_item["lease_expires_at"] = lease_expires_at
+            retry_item["updated_at"] = now_iso
+            try:
+                table.put_item(
+                    Item=to_dynamodb_value(retry_item),
+                    ConditionExpression="attempt_status = :failed AND attempt_count = :prev",
+                    ExpressionAttributeValues={":failed": "FAILED", ":prev": prev_attempts},
+                )
+                return True, "claimed_retry"
+            except Exception as exc:
+                if _is_conditional_check_failed(exc):
+                    return False, "concurrent_retry_claim"
+                raise
+
+        return False, f"unexpected_status_{status}"
+
+    def finalize_delivery_attempt(
+        self,
+        *,
+        night_date: str,
+        location_id: str,
+        chat_id: str,
+        status: str,
+        now_iso: str,
+        run_id: str,
+        message_id: int | None = None,
+        error: str | None = None,
+    ) -> None:
+        """Finalize a claimed SENDING delivery attempt as SENT, FAILED, or UNKNOWN."""
+        if status not in ("SENT", "FAILED", "UNKNOWN"):
+            raise ValueError(f"Unsupported finalize delivery status: {status!r}")
+        table = self._require_deliveries()
+        existing = self.get_delivery_record(night_date=night_date, location_id=location_id, chat_id=str(chat_id))
+        if existing is None:
+            raise RuntimeError("Cannot finalize non-existent delivery record.")
+        updated = dict(existing)
+        updated["attempt_status"] = status
+        updated["run_id"] = run_id
+        updated["lease_expires_at"] = None
+        updated["updated_at"] = now_iso
+        updated["last_error"] = error
+        if status == "SENT":
+            updated["accepted_at"] = now_iso
+            updated["telegram_message_id"] = message_id
+        table.put_item(
+            Item=to_dynamodb_value(updated),
+            ConditionExpression="attempt_status = :sending",
+            ExpressionAttributeValues={":sending": "SENDING"},
+        )
 
 
 def _is_conditional_check_failed(exc: Exception) -> bool:

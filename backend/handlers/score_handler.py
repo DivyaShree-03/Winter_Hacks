@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import json
 import os
 from typing import Any, Callable
 
@@ -12,6 +13,8 @@ from backend.common.scoring import score_weather_summary
 from backend.common.settings import IST_TZ, REQUESTED_MODELS
 from backend.common.weather import parse_iso_date, parse_iso_timestamp_ist
 
+InvokeAlertFn = Callable[[dict[str, Any]], None]
+
 
 def _default_store_from_env() -> DynamoPersistenceStore:
     return DynamoPersistenceStore(
@@ -19,6 +22,20 @@ def _default_store_from_env() -> DynamoPersistenceStore:
         forecasts_table_name=os.environ["FORECASTS_TABLE"],
         decisions_table_name=os.environ["DECISIONS_TABLE"],
     )
+
+
+def _default_invoke_alert(function_name: str) -> InvokeAlertFn:
+    def _invoke(payload: dict[str, Any]) -> None:
+        import boto3  # Imported lazily in Lambda runtime.
+
+        client = boto3.client("lambda")
+        client.invoke(
+            FunctionName=function_name,
+            InvocationType="Event",
+            Payload=json.dumps(payload).encode("utf-8"),
+        )
+
+    return _invoke
 
 
 def _decision_version_for_summary(
@@ -57,6 +74,8 @@ def handle_score(
     _context: Any = None,
     *,
     store: PersistenceStore | None = None,
+    invoke_alert: InvokeAlertFn | None = None,
+    delivery_enabled: bool | None = None,
     now_fn: Callable[[], datetime] = lambda: datetime.now(IST_TZ),
 ) -> dict[str, Any]:
     """Read persisted forecast snapshots for (night_date, mode, run_id) and persist decisions."""
@@ -99,6 +118,7 @@ def handle_score(
     updated: list[str] = []
     skipped_stale_or_duplicate: list[str] = []
     statuses: dict[str, str] = {}
+    alert_eligible_locations: list[str] = []
 
     for loc in locations:
         summary = active_store.get_forecast(
@@ -157,6 +177,30 @@ def handle_score(
             updated.append(loc.id)
         else:
             skipped_stale_or_duplicate.append(loc.id)
+        if decision.get("alert_eligible") is True:
+            alert_eligible_locations.append(loc.id)
+
+    alert_invoked = False
+    is_delivery_enabled = (
+        delivery_enabled
+        if delivery_enabled is not None
+        else os.environ.get("TELEGRAM_DELIVERY_ENABLED", "false").strip().lower() == "true"
+    )
+    if is_delivery_enabled and mode == "LIVE" and alert_eligible_locations:
+        alert_payload = {
+            "night_date": night_date.isoformat(),
+            "mode": "LIVE",
+            "run_id": run_id,
+            "location_ids": alert_eligible_locations,
+        }
+        invoker = invoke_alert
+        if invoker is None:
+            alert_fn_name = os.environ.get("ALERT_FUNCTION_NAME", "").strip()
+            if alert_fn_name:
+                invoker = _default_invoke_alert(alert_fn_name)
+        if invoker is not None:
+            invoker(alert_payload)
+            alert_invoked = True
 
     return {
         "status": "ok",
@@ -167,6 +211,8 @@ def handle_score(
         "skipped_count": len(skipped_stale_or_duplicate),
         "updated_locations": updated,
         "skipped_locations": skipped_stale_or_duplicate,
+        "alert_eligible_locations": alert_eligible_locations,
+        "alert_invoked": alert_invoked,
         "statuses": statuses,
     }
 

@@ -1,10 +1,10 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
 Description: >
-  Pala frost-risk decision-support backend (Gate 4A infrastructure preparation).
-  Includes Locations, Forecasts, and Decisions DynamoDB tables, three least-privilege
-  Python 3.12 Lambda functions, and an initially DISABLED 09:00 IST EventBridge Scheduler.
-  No public endpoints or Telegram resources are provisioned in Gate 4A.
+  Pala frost-risk decision-support backend (Gate 4 + Gate 5A SAM preparation).
+  Includes five core DynamoDB tables, five least-privilege Python 3.12 Lambdas,
+  09:00 IST EventBridge Scheduler, and authenticated Telegram webhook preparation.
+  Automatic Telegram delivery starts disabled until opt-in testing approval.
 
 Parameters:
   SchedulerState:
@@ -14,6 +14,21 @@ Parameters:
       - DISABLED
       - ENABLED
     Description: Keep DISABLED until deployed pipeline smoke test succeeds.
+  TelegramDeliveryEnabled:
+    Type: String
+    Default: "false"
+    AllowedValues:
+      - "false"
+      - "true"
+    Description: Keep false until Gate 5B opt-in testing approval.
+  TelegramSsmPrefix:
+    Type: String
+    Default: "/pala/dev/telegram"
+    Description: SSM Parameter Store SecureString prefix holding bot_token and webhook_secret.
+  DeveloperTestChatIds:
+    Type: String
+    Default: ""
+    Description: Optional comma-separated consenting developer chat IDs for /testalert.
 
 Globals:
   Function:
@@ -72,6 +87,45 @@ Resources:
         - AttributeName: location_id
           KeyType: RANGE
 
+  SubscribersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-subscribers"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: chat_id
+          AttributeType: S
+        - AttributeName: location_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: chat_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: by-location
+          KeySchema:
+            - AttributeName: location_id
+              KeyType: HASH
+            - AttributeName: chat_id
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  DeliveriesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-deliveries"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: night_date_location_id
+          AttributeType: S
+        - AttributeName: chat_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: night_date_location_id
+          KeyType: HASH
+        - AttributeName: chat_id
+          KeyType: RANGE
+
   FetchForecastLogGroup:
     Type: AWS::Logs::LogGroup
     Properties:
@@ -89,6 +143,149 @@ Resources:
     Properties:
       LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-read-api"
       RetentionInDays: 7
+
+  TelegramAlertLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-telegram-alert"
+      RetentionInDays: 7
+
+  TelegramWebhookLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-telegram-webhook"
+      RetentionInDays: 7
+
+  TelegramAlertRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: TelegramAlertLeastPrivilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:Scan
+                  - dynamodb:GetItem
+                Resource: !GetAtt LocationsTable.Arn
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                Resource: !GetAtt DecisionsTable.Arn
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:Query
+                Resource:
+                  - !GetAtt SubscribersTable.Arn
+                  - !Sub "${SubscribersTable.Arn}/index/by-location"
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                Resource: !GetAtt DeliveriesTable.Arn
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${TelegramSsmPrefix}/bot_token"
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt TelegramAlertLogGroup.Arn
+
+  TelegramAlertFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: TelegramAlertLogGroup
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-telegram-alert"
+      CodeUri: .
+      Handler: backend.handlers.alert_handler.lambda_handler
+      Timeout: 60
+      Role: !GetAtt TelegramAlertRole.Arn
+      Environment:
+        Variables:
+          SUBSCRIBERS_TABLE: !Ref SubscribersTable
+          DELIVERIES_TABLE: !Ref DeliveriesTable
+          TELEGRAM_DELIVERY_ENABLED: !Ref TelegramDeliveryEnabled
+          TELEGRAM_BOT_TOKEN_SSM_PARAM: !Sub "${TelegramSsmPrefix}/bot_token"
+
+  TelegramWebhookRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: TelegramWebhookLeastPrivilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:Scan
+                  - dynamodb:GetItem
+                Resource: !GetAtt LocationsTable.Arn
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                Resource: !GetAtt DecisionsTable.Arn
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                Resource: !GetAtt SubscribersTable.Arn
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                Resource: !GetAtt DeliveriesTable.Arn
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${TelegramSsmPrefix}/bot_token"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${TelegramSsmPrefix}/webhook_secret"
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt TelegramWebhookLogGroup.Arn
+
+  TelegramWebhookFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: TelegramWebhookLogGroup
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-telegram-webhook"
+      CodeUri: .
+      Handler: backend.handlers.telegram_webhook.lambda_handler
+      Timeout: 15
+      Role: !GetAtt TelegramWebhookRole.Arn
+      Environment:
+        Variables:
+          SUBSCRIBERS_TABLE: !Ref SubscribersTable
+          DELIVERIES_TABLE: !Ref DeliveriesTable
+          TELEGRAM_BOT_TOKEN_SSM_PARAM: !Sub "${TelegramSsmPrefix}/bot_token"
+          TELEGRAM_WEBHOOK_SECRET_SSM_PARAM: !Sub "${TelegramSsmPrefix}/webhook_secret"
+          DEVELOPER_TEST_CHAT_IDS: !Ref DeveloperTestChatIds
+      Events:
+        TelegramWebhookApi:
+          Type: HttpApi
+          Properties:
+            Path: /telegram/webhook
+            Method: POST
 
   ScoreForecastRole:
     Type: AWS::IAM::Role
@@ -122,6 +319,10 @@ Resources:
                 Resource: !GetAtt DecisionsTable.Arn
               - Effect: Allow
                 Action:
+                  - lambda:InvokeFunction
+                Resource: !GetAtt TelegramAlertFunction.Arn
+              - Effect: Allow
+                Action:
                   - logs:CreateLogStream
                   - logs:PutLogEvents
                 Resource: !GetAtt ScoreForecastLogGroup.Arn
@@ -135,6 +336,10 @@ Resources:
       Handler: backend.handlers.score_handler.lambda_handler
       Timeout: 30
       Role: !GetAtt ScoreForecastRole.Arn
+      Environment:
+        Variables:
+          ALERT_FUNCTION_NAME: !Ref TelegramAlertFunction
+          TELEGRAM_DELIVERY_ENABLED: !Ref TelegramDeliveryEnabled
 
   FetchForecastRole:
     Type: AWS::IAM::Role
@@ -258,7 +463,7 @@ Resources:
     Properties:
       Name: !Sub "${AWS::StackName}-morning-fetch-0900-ist"
       GroupName: default
-      Description: Trigger Pala Open-Meteo fetch at 09:00 IST daily (starts DISABLED until smoke test passes).
+      Description: Trigger Pala Open-Meteo fetch at 09:00 IST daily.
       ScheduleExpression: "cron(0 9 * * ? *)"
       ScheduleExpressionTimezone: "Asia/Kolkata"
       State: !Ref SchedulerState
@@ -279,11 +484,21 @@ Outputs:
     Value: !Ref ForecastsTable
   DecisionsTableName:
     Value: !Ref DecisionsTable
+  SubscribersTableName:
+    Value: !Ref SubscribersTable
+  DeliveriesTableName:
+    Value: !Ref DeliveriesTable
   FetchForecastFunctionName:
     Value: !Ref FetchForecastFunction
   ScoreForecastFunctionName:
     Value: !Ref ScoreForecastFunction
   ReadDecisionsApiFunctionName:
     Value: !Ref ReadDecisionsApiFunction
+  TelegramAlertFunctionName:
+    Value: !Ref TelegramAlertFunction
+  TelegramWebhookFunctionName:
+    Value: !Ref TelegramWebhookFunction
   MorningFetchScheduleName:
     Value: !Ref MorningFetchSchedule
+  TelegramWebhookUrl:
+    Value: !Sub "https://${ServerlessHttpApi}.execute-api.${AWS::Region}.amazonaws.com/telegram/webhook"

@@ -53,3 +53,11 @@
 - Seeded the 6 unverified demonstration locations idempotently into `pala-dev-locations`.
 - Executed live Open-Meteo `TEST` pipeline smoke test (`run_id=gate4b-smoke-20261217T2211IST`, `night_date=2026-12-18`, `logical_run_at=2026-12-17T22:11:00+05:30`): persisted 6 `ForecastsTable` records (`issuance_time=null`), asynchronously invoked `pala-dev-score-forecast`, and wrote 6 `TEST#2026-12-18` decisions (`alert_eligible=False`).
 - Verified duplicate protection (`persisted_count=0`, `duplicate_count=6`, `score_invoked=false` on repeat invoke), direct read-only API Lambda routes (`/health`, `/locations`, `/decisions`, `/location/fatehpur-sikar` with `LIVE` returning `pending` isolated from `TEST`), and CloudWatch logs with 0 errors across all 3 functions.
+
+## 2026-12-17 — Gate 5A: local Telegram bot, alert delivery, and SAM preparation (not deployed)
+- Implemented `backend/aws/telegram_client.py` (SSM Parameter Store `SecureString` runtime secret loader, bounded Telegram HTTP POST sender, `429` `retry_after` handling, `403` opt-out detection, and `UNKNOWN` hold on read timeouts / `5xx` ambiguity).
+- Extended `backend/aws/dynamo.py` with `SubscribersTable` (with `by-location` GSI) and `DeliveriesTable` adapters: webhook `update_id` deduplication, per-recipient conditional `SENDING` lease claims, expired-lease transition to `UNKNOWN`, and strongly consistent `/stop` checks prior to sending.
+- Implemented `backend/handlers/telegram_webhook.py` (`/start`, `/location`, `/tonight`, `/stop`, `/help`, constant-time `hmac.compare_digest` webhook secret verification, private-chat enforcement, explicit opt-in consent, and developer-only `/testalert` gated by consent + `DEVELOPER_TEST_CHAT_IDS` with `[TEST - NOT A LIVE FROST ALERT]` label).
+- Implemented `backend/handlers/alert_handler.py` and gated `ScoreForecastFunction` chaining (`TELEGRAM_DELIVERY_ENABLED` defaulting to `"false"`), enforcing `LIVE`-only, `alert_eligible=true`, `OK`/`ELEVATED`, non-stale, and pre-night-start checks.
+- Prepared `template.yaml` with `SubscribersTable`, `DeliveriesTable`, `TelegramAlertFunction`, `TelegramWebhookFunction` (`POST /telegram/webhook`), scoped IAM/SSM permissions, and `TelegramDeliveryEnabled=false` default. Not deployed in Gate 5A.
+- Added offline Gate 5A tests (`backend/tests/test_telegram.py`).
