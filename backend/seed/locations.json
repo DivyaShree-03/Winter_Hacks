@@ -1,0 +1,56 @@
+[
+  {
+    "id": "fatehpur-sikar",
+    "label": "Fatehpur",
+    "district": "Sikar",
+    "state": "Rajasthan",
+    "lat": 27.99486,
+    "lon": 74.95628,
+    "coordinate_source": "v2 planning document (unverified farm plot)"
+  },
+  {
+    "id": "harsawa-bara-sikar",
+    "label": "Harsawa Bara",
+    "district": "Sikar",
+    "state": "Rajasthan",
+    "lat": 27.91682,
+    "lon": 74.98514,
+    "coordinate_source": "v2 planning document (unverified farm plot)"
+  },
+  {
+    "id": "bharatpur-bharatpur",
+    "label": "Bharatpur",
+    "district": "Bharatpur",
+    "state": "Rajasthan",
+    "lat": 27.21731,
+    "lon": 77.49009,
+    "coordinate_source": "v2 planning document (unverified farm plot)"
+  },
+  {
+    "id": "churu-churu",
+    "label": "Churu",
+    "district": "Churu",
+    "state": "Rajasthan",
+    "lat": 28.30415,
+    "lon": 74.96718,
+    "coordinate_source": "v2 planning document (unverified farm plot)"
+  },
+  {
+    "id": "jhunjhunu-jhunjhunu",
+    "label": "Jhunjhunu",
+    "district": "Jhunjhunu",
+    "state": "Rajasthan",
+    "lat": 28.12559,
+    "lon": 75.39797,
+    "coordinate_source": "v2 planning document (unverified farm plot)"
+  },
+  {
+    "id": "nagaur-nagaur",
+    "label": "Nagaur",
+    "district": "Nagaur",
+    "state": "Rajasthan",
+    "lat": 27.20201,
+    "lon": 73.73394,
+    "coordinate_source": "v2 planning document (unverified farm plot)"
+  }
+]

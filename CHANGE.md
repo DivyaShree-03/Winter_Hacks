@@ -9,3 +9,9 @@
 - Replace unconditional agronomic prescriptions with risk decision support; domain review needed before agricultural recommendations.
 - No implementation, successful forecast test, deployed AWS infrastructure or bot delivery has been verified by these docs.
 - Owner to review the draft and approve next gate. Use this log for actual changes, dates, evidence and reasons.
+
+## 2026-12-17 — Gate 0 & Gate 1: local Open-Meteo weather engine
+- Created documentation-only Gate 0 initial commit (`f5b0f50`) with the eight starter files.
+- Implemented standard-library Python 3.12 weather ingestion package (`backend/common/settings.py`, `backend/common/weather.py`, `backend/common/openmeteo.py`), six seeded Rajasthan demonstration locations (`backend/seed/locations.json`), and local CLI (`backend/tools/fetch_forecast.py`).
+- Verified Open-Meteo Forecast API model IDs (`jma_seamless`, `ecmwf_ifs025`, `icon_seamless`, `gfs_seamless`), explicit `celsius`/`kmh` units, `Asia/Kolkata` timezone, and 15-hour night window (`D 18:00` through `D+1 08:00` IST). Open-Meteo `/v1/forecast` does not provide verified model run issuance timestamps in the payload, so `issuance_time` is preserved as `None`/`unknown` rather than copied from `fetched_at`.
+- Added offline Gate 1 acceptance tests (`backend/tests/test_weather.py`, `backend/tests/fixtures/synthetic_openmeteo_multi.json`) covering W01–W12 and recorded local raw snapshots under `data/forecast/` (gitignored).
