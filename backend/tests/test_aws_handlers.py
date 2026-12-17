@@ -23,6 +23,7 @@ from backend.common.settings import (
     DEFAULT_TIMEOUT_SECONDS,
     IST_TZ,
     REPO_ROOT,
+    REQUESTED_MODELS,
 )
 from backend.handlers.api_handler import handle_api
 from backend.handlers.fetch_handler import handle_fetch
@@ -489,6 +490,125 @@ class TestGate4AAwsHandlers(unittest.TestCase):
             now_fn=lambda: t_eval,
         )
         self.assertEqual(json.loads(replay_resp["body"])["status"], "pending")
+
+    def test_fetch_forecast_role_has_scoped_get_item_permissions(self) -> None:
+        tpl_text = TEMPLATE_PATH.read_text(encoding="utf-8")
+        role_match = re.search(
+            r"FetchForecastRole:\s+Type:\s+AWS::IAM::Role.*?(?=^\s{2}FetchForecastFunction:)",
+            tpl_text,
+            re.DOTALL | re.MULTILINE,
+        )
+        self.assertIsNotNone(role_match)
+        role_block = role_match.group(0)
+
+        self.assertRegex(
+            role_block,
+            r"dynamodb:PutItem\s+- dynamodb:GetItem\s+Resource:\s+!GetAtt ForecastsTable\.Arn",
+        )
+        self.assertRegex(
+            role_block,
+            r"dynamodb:GetItem\s+Resource:\s+!GetAtt DecisionsTable\.Arn",
+        )
+        self.assertNotIn("dynamodb:PutItem\n                Resource: !GetAtt DecisionsTable.Arn", role_block)
+
+    def test_newer_unavailable_replaces_older_while_older_and_malformed_blocked(self) -> None:
+        store, res = _make_store()
+        fixture_json = json.dumps(_full_four_model_fixture())
+
+        # 1) 09:00 IST run succeeds
+        t_0900 = datetime(2026, 12, 17, 9, 0, tzinfo=IST_TZ)
+        handle_fetch(
+            {"mode": "LIVE", "scheduled_time": "2026-12-17T03:30:00Z", "location_ids": ["fatehpur-sikar"]},
+            store=store,
+            http_get=lambda _u, _t: (200, fixture_json),
+            invoke_score=lambda ev: handle_score(ev, store=store, now_fn=lambda: t_0900),
+            now_fn=lambda: t_0900,
+        )
+
+        # 2) Older 06:00 IST unavailable forecast retry arrives late -> must NOT overwrite 09:00 decision
+        t_0600 = datetime(2026, 12, 17, 6, 0, tzinfo=IST_TZ)
+        r_0600 = handle_fetch(
+            {"mode": "LIVE", "scheduled_time": "2026-12-17T00:30:00Z", "location_ids": ["fatehpur-sikar"]},
+            store=store,
+            http_get=lambda _u, _t: (400, "Bad Request"),
+            invoke_score=lambda ev: handle_score(ev, store=store, now_fn=lambda: t_0900 + timedelta(minutes=5)),
+            now_fn=lambda: t_0600,
+        )
+        self.assertEqual(r_0600["unavailable_count"], 1)
+        still_0900 = store.get_decision_record(night_date="2026-12-18", location_id="fatehpur-sikar", data_mode="LIVE")
+        self.assertEqual(still_0900["decision"]["fetched_at"], t_0900.isoformat())
+
+        # 3) Genuinely newer 14:00 IST forecast fails Open-Meteo and persists valid UNAVAILABLE -> MUST replace 09:00
+        t_1400 = datetime(2026, 12, 17, 14, 0, tzinfo=IST_TZ)
+        handle_fetch(
+            {"mode": "LIVE", "scheduled_time": "2026-12-17T08:30:00Z", "location_ids": ["fatehpur-sikar"]},
+            store=store,
+            http_get=lambda _u, _t: (400, "Outage"),
+            invoke_score=lambda ev: handle_score(ev, store=store, now_fn=lambda: t_1400),
+            now_fn=lambda: t_1400,
+        )
+        replaced = store.get_decision_record(night_date="2026-12-18", location_id="fatehpur-sikar", data_mode="LIVE")
+        self.assertEqual(replaced["decision"]["decision_status"], "UNAVAILABLE")
+        self.assertEqual(replaced["decision"]["fetched_at"], t_1400.isoformat())
+
+        # Read-only API reports the newer UNAVAILABLE decision as status='error' and score=None
+        api_single = handle_api(
+            {"rawPath": "/location/fatehpur-sikar", "queryStringParameters": {"night_date": "2026-12-18"}},
+            store=store,
+            now_fn=lambda: t_1400 + timedelta(minutes=5),
+        )
+        api_single_body = json.loads(api_single["body"])
+        self.assertEqual(api_single_body["status"], "error")
+        self.assertEqual(api_single_body["decision"]["decision_status"], "UNAVAILABLE")
+        self.assertIsNone(api_single_body["decision"]["score"])
+
+        api_all = handle_api(
+            {"rawPath": "/decisions", "queryStringParameters": {"night_date": "2026-12-18"}},
+            store=store,
+            now_fn=lambda: t_1400 + timedelta(minutes=5),
+        )
+        api_all_body = json.loads(api_all["body"])
+        self.assertEqual(api_all_body["status"], "error")
+        self.assertEqual(api_all_body["decisions"][0]["decision_status"], "UNAVAILABLE")
+
+        # 4) Malformed or future fetched_at stored in ForecastsTable must NOT overwrite existing decision
+        # First put a valid 15:00 OK decision
+        t_1500 = datetime(2026, 12, 17, 15, 0, tzinfo=IST_TZ)
+        handle_fetch(
+            {"mode": "LIVE", "scheduled_time": "2026-12-17T09:30:00Z", "location_ids": ["fatehpur-sikar"]},
+            store=store,
+            http_get=lambda _u, _t: (200, fixture_json),
+            invoke_score=lambda ev: handle_score(ev, store=store, now_fn=lambda: t_1500),
+            now_fn=lambda: t_1500,
+        )
+        # Inject a malformed forecast record directly into ForecastsTable with bad fetched_at
+        res.tables["fc"].rows[("fatehpur-sikar", "2026-12-18#LIVE#bad-ts")] = to_dynamodb_value(
+            {
+                "location_id": "fatehpur-sikar",
+                "night_date_run_id": "2026-12-18#LIVE#bad-ts",
+                "data_mode": "LIVE",
+                "summary": {
+                    "location_id": "fatehpur-sikar",
+                    "location_label": "Fatehpur",
+                    "night_date": "2026-12-18",
+                    "data_mode": "LIVE",
+                    "data_status": "ok",
+                    "fetched_at": "not-a-timestamp",
+                    "requested_models": list(REQUESTED_MODELS),
+                    "models": {},
+                },
+            }
+        )
+        bad_res = handle_score(
+            {"mode": "LIVE", "night_date": "2026-12-18", "run_id": "bad-ts", "location_ids": ["fatehpur-sikar"]},
+            store=store,
+            now_fn=lambda: t_1500 + timedelta(minutes=10),
+        )
+        self.assertEqual(bad_res["updated_count"], 0)
+        self.assertEqual(bad_res["skipped_count"], 1)
+        preserved = store.get_decision(night_date="2026-12-18", location_id="fatehpur-sikar", data_mode="LIVE")
+        self.assertEqual(preserved["fetched_at"], t_1500.isoformat())
+        self.assertEqual(preserved["decision_status"], "UNCERTAIN")
 
 
 if __name__ == "__main__":

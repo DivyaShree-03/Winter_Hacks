@@ -38,13 +38,14 @@ def _decision_version_for_summary(
     if isinstance(raw_fetched, str) and raw_fetched.strip():
         try:
             fetched_dt = parse_iso_timestamp_ist(raw_fetched, require_explicit_tz=True)
-            fetched_stamp = utc_version_stamp(fetched_dt)
+            if fetched_dt <= fallback_dt:
+                fetched_stamp = utc_version_stamp(fetched_dt)
         except ValueError:
             fetched_stamp = None
 
     if fetched_stamp is None:
         base_stamp = utc_version_stamp(logical_run_at) if logical_run_at is not None else utc_version_stamp(fallback_dt)
-        return f"{base_stamp}|missing_fetch", False
+        return f"{base_stamp}|invalid_or_missing_fetch", False
 
     if logical_run_at is not None:
         return f"{utc_version_stamp(logical_run_at)}|{fetched_stamp}", True
@@ -141,8 +142,8 @@ def handle_score(
             logical_run_at=logical_run_at,
             fallback_dt=eval_dt,
         )
-        if missing_record or decision["decision_status"] == "UNAVAILABLE":
-            # Unavailable / missing records must never overwrite an existing decision.
+        if missing_record:
+            # Missing forecast records must never overwrite an existing decision.
             allow_overwrite = False
 
         wrote = active_store.put_decision(

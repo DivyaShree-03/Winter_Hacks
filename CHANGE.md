@@ -45,3 +45,4 @@
 - Aligned `FetchForecastFunction` timeout in `template.yaml` to `320s` (exceeding the 6-location `288s` worst-case retry budget + DynamoDB overhead) and restricted `MorningFetchSchedulerRole` trust policy with `aws:SourceAccount` and `aws:SourceArn` (`:schedule-group/default`).
 - Hardened `backend/handlers/api_handler.py` to mark malformed or future `fetched_at` timestamps `UNAVAILABLE` with top-level `status: "error"` and stale decisions as `status: "stale"`.
 - Added regression tests covering all 8 reliability fixes in `backend/tests/test_aws_handlers.py`.
+- Added pre-push Gate 4A fixes: granted scoped `dynamodb:GetItem` on `ForecastsTable` and `DecisionsTable` in `FetchForecastRole` (`template.yaml`), allowed genuinely newer validly timestamped `UNAVAILABLE` forecast records to supersede older decisions while blocking missing/malformed/future/older overwrites (`backend/handlers/score_handler.py`), and added regression tests for both.
