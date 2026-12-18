@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -12,7 +12,11 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from backend.common.openmeteo import HttpGetFn, default_http_get
-from backend.common.replay import extract_replay_night_forecast
+from backend.common.replay import (
+    DEFAULT_MIN_RELEASE_MARGIN_HOURS,
+    extract_replay_night_forecast,
+    select_archived_run,
+)
 from backend.common.settings import IST_TZ
 from backend.common.weather import build_night_window, parse_iso_date, parse_iso_timestamp_ist
 from backend.handlers.alert_handler import handle_alert
@@ -184,18 +188,22 @@ def import_replay_snapshot_file(
     retrieved_at = parse_iso_timestamp_ist(str(raw_doc["retrieved_at"]), require_explicit_tz=True)
 
     window_start, _, _ = build_night_window(parsed_night)
-    if run_init >= sim_decision:
-        raise ValueError(
-            "Invalid replay provenance: model_run_initialized_at must precede simulated_decision_at."
-        )
     if sim_decision >= window_start:
         raise ValueError(
             "Invalid replay provenance: simulated_decision_at must precede night window start."
         )
+    # Enforce existing Gate 3 6.0-hour conservative release-margin assumption and valid run cycle.
+    select_archived_run(
+        sim_decision,
+        explicit_run_utc=run_init.astimezone(timezone.utc),
+        min_release_margin_hours=DEFAULT_MIN_RELEASE_MARGIN_HOURS,
+    )
 
     if "raw_response" in raw_doc:
+        raw_payload = raw_doc.get("raw_response")
+        is_synthetic = isinstance(raw_payload, dict) and bool(raw_payload.get("_fixture_label"))
         summary = extract_replay_night_forecast(
-            payload=None if raw_doc.get("error") else raw_doc.get("raw_response"),
+            payload=None if raw_doc.get("error") else raw_payload,
             location_id=loc_id,
             location_label=str(raw_doc.get("location_label") or loc_id),
             night_date=parsed_night,
@@ -208,13 +216,22 @@ def import_replay_snapshot_file(
             if (raw_doc.get("request_params") or {}).get("models")
             else ("jma_seamless", "ecmwf_ifs025", "icon_seamless", "gfs_seamless"),
         )
+        if is_synthetic:
+            summary["source"] = "synthetic-test-fixture"
+            summary["source_provenance"] = "synthetic_fixture"
+        elif raw_doc.get("source") == "open-meteo-single-runs" and not raw_doc.get("error"):
+            summary["source_provenance"] = "actual_open_meteo"
+        else:
+            summary["source_provenance"] = "unknown"
         if raw_doc.get("error"):
             summary["error"] = str(raw_doc["error"])
             summary["data_status"] = "unavailable"
     else:
         if not isinstance(raw_doc.get("models"), dict):
             raise ValueError("Extracted REPLAY summary must contain a 'models' mapping.")
-        summary = raw_doc
+        summary = dict(raw_doc)
+        if "source_provenance" not in summary:
+            summary["source_provenance"] = "synthetic_fixture" if summary.get("_fixture_label") else "unknown"
 
     run_init_slug = str(summary.get("model_run_initialized_at") or "replay").replace(":", "")
     ret_slug = str(summary.get("retrieved_at") or "").replace(":", "")

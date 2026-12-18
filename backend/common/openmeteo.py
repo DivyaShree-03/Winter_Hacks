@@ -271,4 +271,14 @@ def fetch_and_extract_location(
     summary["request_url"] = request.url
     summary["request_params"] = request.params
     summary["snapshot_path"] = str(snapshot_path) if snapshot_path is not None else None
+    has_fixture_label = isinstance(raw_payload, dict) and bool(raw_payload.get("_fixture_label"))
+    if has_fixture_label:
+        summary["source"] = "synthetic-test-fixture"
+        summary["source_provenance"] = "synthetic_fixture"
+    elif fetch_error is not None:
+        summary["source_provenance"] = "unknown"
+    elif http_get is default_http_get:
+        summary["source_provenance"] = "actual_open_meteo"
+    else:
+        summary["source_provenance"] = "synthetic_fixture"
     return summary

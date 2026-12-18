@@ -356,7 +356,8 @@ class TestPhase2LocalDemo(unittest.TestCase):
                 self.assertIn("jma_seamless", card["individual_models"])
                 self.assertEqual(card["individual_models"]["jma_seamless"]["risk_band"], "ELEVATED")
                 self.assertEqual(card["forecast_age_seconds"], 5400.0)
-                self.assertEqual(card["source"], "open-meteo-forecast")
+                self.assertEqual(card["source"], "synthetic-test-fixture")
+                self.assertEqual(card["source_provenance"], "synthetic_fixture")
                 self.assertNotIn("internal_secret", resp["body"])
                 self.assertNotIn("SHOULD_NOT_LEAK", resp["body"])
                 self.assertNotIn("999999999", resp["body"])
@@ -426,6 +427,39 @@ class TestPhase2LocalDemo(unittest.TestCase):
                 )
                 with self.assertRaises(ValueError):
                     import_replay_snapshot_file(store=store, snapshot_path=future_run, now_fn=lambda: now_dt)
+
+                # Reject run violating conservative 6.0h release margin (00:00Z = 05:30 IST -> 3.5h before 09:00 IST)
+                short_margin = Path(tmpdir) / "short_margin.json"
+                short_margin.write_text(
+                    json.dumps({**replay_snap, "model_run_initialized_at": "2026-12-14T00:00:00+00:00"}),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ValueError):
+                    import_replay_snapshot_file(store=store, snapshot_path=short_margin, now_fn=lambda: now_dt)
+
+                # Verify unknown provenance is never fabricated as actual Open-Meteo
+                unknown_store = SQLitePersistenceStore(":memory:")
+                try:
+                    raw_dec = dict(dec)
+                    raw_dec.pop("source", None)
+                    raw_dec.pop("source_provenance", None)
+                    raw_dec["reasons"] = ["Stored decision without explicit source."]
+                    unknown_store.put_decision(
+                        run_id="unk-1",
+                        decision_version="2026-12-17T03:30:00.000000Z",
+                        decision=raw_dec,
+                        allow_overwrite=True,
+                    )
+                    unk_resp = handle_api(
+                        {"rawPath": "/location/fatehpur-sikar", "queryStringParameters": {"night_date": "2026-12-18", "mode": "TEST"}},
+                        store=unknown_store,
+                        now_fn=lambda: now_dt,
+                    )
+                    unk_card = json.loads(unk_resp["body"])["decision"]
+                    self.assertEqual(unk_card["source"], "unknown")
+                    self.assertEqual(unk_card["source_provenance"], "unknown")
+                finally:
+                    unknown_store.close()
 
                 # Reject missing provenance fields
                 missing_prov = Path(tmpdir) / "missing_prov.json"

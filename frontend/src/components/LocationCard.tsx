@@ -1,16 +1,25 @@
-import { formatForecastAge, formatIstTimestamp, STALE_MAX_SECONDS } from "../api";
+import {
+  formatForecastAge,
+  formatIstTimestamp,
+  formatSourceProvenanceLabel,
+  STALE_MAX_SECONDS,
+} from "../api";
 import type { CardStateLabel, DataMode, DecisionCard, LocationInfo } from "../types";
 import { StatusBadge } from "./StatusBadge";
 
 interface LocationCardProps {
   location: LocationInfo;
   decision: DecisionCard | null;
+  effectiveAgeSeconds: number | null;
   mode: DataMode;
   nightDate: string;
   onInspect: (locationId: string) => void;
 }
 
-export function resolveCardState(decision: DecisionCard | null): CardStateLabel {
+export function resolveCardState(
+  decision: DecisionCard | null,
+  effectiveAgeSeconds: number | null = null,
+): CardStateLabel {
   if (!decision) {
     return "PENDING";
   }
@@ -18,11 +27,12 @@ export function resolveCardState(decision: DecisionCard | null): CardStateLabel 
   if (ds === "UNAVAILABLE" || ds === "STALE" || ds === "UNCERTAIN") {
     return ds;
   }
+  const age = effectiveAgeSeconds ?? decision.forecast_age_seconds;
   if (
     decision.data_mode !== "REPLAY" &&
-    decision.forecast_age_seconds !== null &&
-    decision.forecast_age_seconds !== undefined &&
-    decision.forecast_age_seconds > STALE_MAX_SECONDS
+    age !== null &&
+    age !== undefined &&
+    age > STALE_MAX_SECONDS
   ) {
     return "STALE";
   }
@@ -38,17 +48,16 @@ export function resolveCardState(decision: DecisionCard | null): CardStateLabel 
 export function LocationCard({
   location,
   decision,
+  effectiveAgeSeconds,
   mode,
   nightDate,
   onInspect,
 }: LocationCardProps) {
-  const cardState = resolveCardState(decision);
+  const cardState = resolveCardState(decision, effectiveAgeSeconds);
+  const age = effectiveAgeSeconds ?? decision?.forecast_age_seconds ?? null;
   const isStale =
     cardState === "STALE" ||
-    (mode !== "REPLAY" &&
-      decision?.forecast_age_seconds !== null &&
-      decision?.forecast_age_seconds !== undefined &&
-      decision.forecast_age_seconds > STALE_MAX_SECONDS);
+    (mode !== "REPLAY" && age !== null && age > STALE_MAX_SECONDS);
   const isResolvedOk =
     decision !== null &&
     decision.decision_status === "OK" &&
@@ -56,12 +65,22 @@ export function LocationCard({
     decision.score !== null;
 
   const advisoryText =
-    decision?.advisory ??
-    `No persisted ${mode} decision found yet for ${nightDate}. Do not treat missing data as low risk; check official local guidance.`;
+    isStale && decision?.decision_status !== "STALE"
+      ? "Forecast is now older than 6 hours (stale); refresh updates before making decisions. Check official local guidance."
+      : decision?.advisory ??
+        (mode === "REPLAY"
+          ? `Outside archived replay coverage for ${nightDate}.`
+          : `No saved ${mode} update yet for ${nightDate}. Do not treat missing data as low risk.`);
 
   const availableCount = decision?.available_models?.length ?? 0;
   const totalModelsCount =
     availableCount + Object.keys(decision?.missing_models ?? {}).length;
+
+  const showProvenanceTag =
+    decision !== null &&
+    (decision.source_provenance === "synthetic_fixture" ||
+      decision.source_provenance === "unknown" ||
+      mode === "REPLAY");
 
   return (
     <article className={`loc-card loc-card--${cardState.toLowerCase()}`}>
@@ -75,9 +94,11 @@ export function LocationCard({
         <StatusBadge status={cardState} />
       </div>
 
-      {mode !== "LIVE" && (
+      {showProvenanceTag && (
         <p className="mode-pill-inline">
-          {mode === "TEST" ? "TEST DATA — NOT AN ACTIONABLE WARNING" : "HISTORICAL REPLAY — ARCHIVE ONLY"}
+          {mode === "REPLAY"
+            ? "ARCHIVED REPLAY — NOT A CURRENT WARNING"
+            : formatSourceProvenanceLabel(decision?.source_provenance, decision?.source)}
         </p>
       )}
 
@@ -85,35 +106,37 @@ export function LocationCard({
 
       <dl className="loc-card__meta">
         <div className="loc-card__meta-row">
-          <dt>Models</dt>
+          <dt>Model Agreement</dt>
           <dd>
             {decision
-              ? `${availableCount}/${totalModelsCount || 4} valid${
+              ? `${availableCount}/${totalModelsCount || 4} models${
                   decision.model_spread_c !== null && decision.model_spread_c !== undefined
                     ? ` · Spread ${decision.model_spread_c.toFixed(1)}°C`
                     : ""
                 }`
-              : "Awaiting pipeline run"}
+              : mode === "REPLAY"
+                ? "Outside archive"
+                : "Waiting for forecast run"}
           </dd>
         </div>
 
         <div className="loc-card__meta-row">
-          <dt>{mode === "REPLAY" ? "Simulated Decision" : "Forecast Fetched"}</dt>
+          <dt>{mode === "REPLAY" ? "Simulated Decision Time" : "Updated"}</dt>
           <dd>
             {mode === "REPLAY"
               ? formatIstTimestamp(decision?.simulated_decision_at)
               : formatIstTimestamp(decision?.fetched_at)}
-            {mode !== "REPLAY" && decision?.forecast_age_seconds !== null && decision?.forecast_age_seconds !== undefined && (
+            {mode !== "REPLAY" && age !== null && (
               <span className={isStale ? "age-tag age-tag--stale" : "age-tag"}>
                 {" · "}
-                {formatForecastAge(decision.forecast_age_seconds)}
+                {formatForecastAge(age)}
               </span>
             )}
           </dd>
         </div>
 
         <div className="loc-card__meta-row">
-          <dt>Provisional Index</dt>
+          <dt>Risk Index (Provisional)</dt>
           <dd className="tabular-nums">
             {isResolvedOk ? (
               <>
@@ -123,8 +146,8 @@ export function LocationCard({
             ) : (
               <span className="muted-note">
                 {cardState === "PENDING"
-                  ? "Pending — not yet scored"
-                  : "Unresolved — candidate index withheld"}
+                  ? "Not available yet"
+                  : "Withheld (forecast unresolved)"}
               </span>
             )}
           </dd>
@@ -137,7 +160,7 @@ export function LocationCard({
           className="btn btn--secondary btn--full"
           onClick={() => onInspect(location.id)}
         >
-          View model breakdown
+          View model details
         </button>
       </div>
     </article>

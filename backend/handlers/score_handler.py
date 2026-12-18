@@ -157,6 +157,14 @@ def handle_score(
         else:
             decision = score_weather_summary(summary, evaluated_at=eval_dt, data_mode=mode)
 
+        if "source" in summary and summary.get("source"):
+            decision["source"] = summary["source"]
+        if "source_provenance" in summary and summary.get("source_provenance"):
+            decision["source_provenance"] = summary["source_provenance"]
+        elif missing_record:
+            decision["source"] = "unknown"
+            decision["source_provenance"] = "unknown"
+
         version_stamp, allow_overwrite = _decision_version_for_summary(
             summary=summary,
             logical_run_at=logical_run_at,

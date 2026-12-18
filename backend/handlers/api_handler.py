@@ -150,12 +150,27 @@ def _public_coldest_model(raw_coldest: Any) -> dict[str, Any] | None:
     return {field: raw_coldest.get(field) for field in allowed if field in raw_coldest}
 
 
+def _public_source_provenance(decision: dict[str, Any]) -> tuple[str, str]:
+    """Resolve honest persisted source attribution without fabrications."""
+    raw_source = str(decision.get("source") or "").strip()
+    explicit_prov = str(decision.get("source_provenance") or "").strip()
+    reasons_text = " ".join(str(r) for r in (decision.get("reasons") or []))
+
+    if "SYNTHETIC" in reasons_text.upper() or raw_source == "synthetic-test-fixture":
+        return raw_source or "synthetic-test-fixture", "synthetic_fixture"
+    if explicit_prov in ("actual_open_meteo", "synthetic_fixture", "unknown"):
+        return raw_source or "unknown", explicit_prov
+    if raw_source in ("open-meteo-forecast", "open-meteo-single-runs"):
+        return raw_source, "actual_open_meteo"
+    if raw_source:
+        return raw_source, "unknown"
+    return "unknown", "unknown"
+
+
 def _public_decision_card(decision: dict[str, Any]) -> dict[str, Any]:
     """Return explicitly allowlisted public-safe fields matching ARCHITECTURE.md API contract."""
     data_mode = decision.get("data_mode")
-    default_source = (
-        "open-meteo-single-runs" if data_mode == "REPLAY" else "open-meteo-forecast"
-    )
+    source_name, source_provenance = _public_source_provenance(decision)
     card: dict[str, Any] = {
         "location_id": decision.get("location_id"),
         "location_label": decision.get("location_label"),
@@ -178,7 +193,8 @@ def _public_decision_card(decision: dict[str, Any]) -> dict[str, Any]:
         "evaluated_at": decision.get("evaluated_at"),
         "forecast_age_seconds": decision.get("forecast_age_seconds"),
         "scoring_config_version": decision.get("scoring_config_version"),
-        "source": decision.get("source") or default_source,
+        "source": source_name,
+        "source_provenance": source_provenance,
     }
     if data_mode == "REPLAY":
         for replay_key in (

@@ -80,6 +80,7 @@ export interface DecisionCard {
   forecast_age_seconds: number | null;
   scoring_config_version: string | null;
   source: string;
+  source_provenance?: "actual_open_meteo" | "synthetic_fixture" | "unknown" | string;
   model_run_initialized_at?: string;
   forecast_availability_basis?: string;
   simulated_decision_at?: string;
