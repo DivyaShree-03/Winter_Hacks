@@ -18,6 +18,14 @@ export function resolveCardState(decision: DecisionCard | null): CardStateLabel 
   if (ds === "UNAVAILABLE" || ds === "STALE" || ds === "UNCERTAIN") {
     return ds;
   }
+  if (
+    decision.data_mode !== "REPLAY" &&
+    decision.forecast_age_seconds !== null &&
+    decision.forecast_age_seconds !== undefined &&
+    decision.forecast_age_seconds > STALE_MAX_SECONDS
+  ) {
+    return "STALE";
+  }
   if (ds === "OK") {
     const rb = String(decision.risk_band || "UNAVAILABLE").toUpperCase();
     if (rb === "ELEVATED" || rb === "WATCH" || rb === "LOW" || rb === "MINIMAL") {
@@ -35,13 +43,17 @@ export function LocationCard({
   onInspect,
 }: LocationCardProps) {
   const cardState = resolveCardState(decision);
-  const isResolvedOk =
-    decision !== null && decision.decision_status === "OK" && decision.score !== null;
   const isStale =
     cardState === "STALE" ||
-    (decision?.forecast_age_seconds !== null &&
+    (mode !== "REPLAY" &&
+      decision?.forecast_age_seconds !== null &&
       decision?.forecast_age_seconds !== undefined &&
       decision.forecast_age_seconds > STALE_MAX_SECONDS);
+  const isResolvedOk =
+    decision !== null &&
+    decision.decision_status === "OK" &&
+    !isStale &&
+    decision.score !== null;
 
   const advisoryText =
     decision?.advisory ??

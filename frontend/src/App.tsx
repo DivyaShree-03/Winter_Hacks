@@ -6,6 +6,7 @@ import {
   getHealth,
   getLocationDetail,
   getLocations,
+  STALE_MAX_SECONDS,
   VERIFIED_REPLAY_DATES,
 } from "./api";
 import { LocationCard } from "./components/LocationCard";
@@ -142,6 +143,22 @@ export function App() {
     () => locations.find((loc) => loc.id === inspectedLocId) ?? null,
     [locations, inspectedLocId],
   );
+
+  const hasStaleDecision = useMemo(() => {
+    if (!decisionsResp || mode === "REPLAY") {
+      return false;
+    }
+    if (decisionsResp.status === "stale") {
+      return true;
+    }
+    return decisionsResp.decisions.some(
+      (d) =>
+        d.decision_status === "STALE" ||
+        (d.forecast_age_seconds !== null &&
+          d.forecast_age_seconds !== undefined &&
+          d.forecast_age_seconds > STALE_MAX_SECONDS),
+    );
+  }, [decisionsResp, mode]);
 
   const isLocalDemo = Boolean(health?.local_demo || decisionsResp?.local_demo);
 
@@ -282,7 +299,7 @@ export function App() {
           </div>
         )}
 
-        {!loading && !apiError && decisionsResp?.status === "stale" && (
+        {!loading && !apiError && hasStaleDecision && (
           <div className="state-panel state-panel--stale" role="alert">
             <strong>Stale Forecast Warning:</strong> At least one persisted {mode} decision is older
             than 6 hours. Refresh the local forecast pipeline before relying on these cards.

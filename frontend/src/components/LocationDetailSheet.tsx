@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import {
   formatForecastAge,
   formatIstTimestamp,
@@ -28,18 +29,47 @@ export function LocationDetailSheet({
   nightDate,
   onClose,
 }: LocationDetailSheetProps) {
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!location) {
+      return;
+    }
+    previousFocusRef.current = document.activeElement as HTMLElement | null;
+    closeButtonRef.current?.focus();
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      previousFocusRef.current?.focus();
+    };
+  }, [location]);
+
   if (!location) {
     return null;
   }
 
   const cardState = resolveCardState(decision);
-  const isResolvedOk =
-    decision !== null && decision.decision_status === "OK" && decision.score !== null;
   const isStale =
     cardState === "STALE" ||
-    (decision?.forecast_age_seconds !== null &&
+    (mode !== "REPLAY" &&
+      decision?.forecast_age_seconds !== null &&
       decision?.forecast_age_seconds !== undefined &&
       decision.forecast_age_seconds > STALE_MAX_SECONDS);
+  const isResolvedOk =
+    decision !== null &&
+    decision.decision_status === "OK" &&
+    !isStale &&
+    decision.score !== null;
   const modelEntries = Object.values(decision?.individual_models ?? {});
   const missingEntries = Object.entries(decision?.missing_models ?? {});
 
@@ -49,6 +79,11 @@ export function LocationDetailSheet({
       role="dialog"
       aria-modal="true"
       aria-labelledby="detail-dialog-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
     >
       <div className="detail-sheet">
         <header className="detail-sheet__header">
@@ -60,7 +95,13 @@ export function LocationDetailSheet({
               {location.label} ({location.district})
             </h2>
           </div>
-          <button type="button" className="btn btn--ghost" onClick={onClose}>
+          <button
+            ref={closeButtonRef}
+            type="button"
+            className="btn btn--ghost"
+            onClick={onClose}
+            aria-label={`Close ${location.label} details`}
+          >
             Close ✕
           </button>
         </header>

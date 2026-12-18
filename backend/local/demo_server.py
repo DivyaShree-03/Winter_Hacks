@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 from backend.common.openmeteo import HttpGetFn, default_http_get
 from backend.common.replay import extract_replay_night_forecast
 from backend.common.settings import IST_TZ
-from backend.common.weather import parse_iso_date, parse_iso_timestamp_ist
+from backend.common.weather import build_night_window, parse_iso_date, parse_iso_timestamp_ist
 from backend.handlers.alert_handler import handle_alert
 from backend.handlers.api_handler import handle_api
 from backend.handlers.fetch_handler import handle_fetch
@@ -153,26 +153,56 @@ def import_replay_snapshot_file(
     now_fn: Callable[[], datetime] = lambda: datetime.now(IST_TZ),
 ) -> dict[str, Any]:
     """Import a saved Gate 3 REPLAY snapshot JSON (or already-extracted summary) into SQLite."""
-    raw_doc = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    try:
+        raw_doc = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Malformed JSON in replay file {snapshot_path}: {exc}") from exc
+
     if not isinstance(raw_doc, dict) or raw_doc.get("data_mode") != "REPLAY":
         raise ValueError(f"Expected REPLAY snapshot/summary JSON at {snapshot_path}.")
+
+    required_fields = (
+        "location_id",
+        "night_date",
+        "model_run_initialized_at",
+        "forecast_availability_basis",
+        "simulated_decision_at",
+        "retrieved_at",
+    )
+    missing = [f for f in required_fields if not raw_doc.get(f)]
+    if missing:
+        raise ValueError(f"Replay JSON missing required provenance fields: {', '.join(missing)}")
+
+    loc_id = str(raw_doc["location_id"]).strip()
+    valid_locs = {loc.id for loc in store.list_locations()}
+    if loc_id not in valid_locs:
+        raise ValueError(f"Unknown location_id {loc_id!r} in replay JSON.")
+
+    parsed_night = parse_iso_date(str(raw_doc["night_date"]))
+    run_init = parse_iso_timestamp_ist(str(raw_doc["model_run_initialized_at"]), require_explicit_tz=True)
+    sim_decision = parse_iso_timestamp_ist(str(raw_doc["simulated_decision_at"]), require_explicit_tz=True)
+    retrieved_at = parse_iso_timestamp_ist(str(raw_doc["retrieved_at"]), require_explicit_tz=True)
+
+    window_start, _, _ = build_night_window(parsed_night)
+    if run_init >= sim_decision:
+        raise ValueError(
+            "Invalid replay provenance: model_run_initialized_at must precede simulated_decision_at."
+        )
+    if sim_decision >= window_start:
+        raise ValueError(
+            "Invalid replay provenance: simulated_decision_at must precede night window start."
+        )
 
     if "raw_response" in raw_doc:
         summary = extract_replay_night_forecast(
             payload=None if raw_doc.get("error") else raw_doc.get("raw_response"),
-            location_id=str(raw_doc["location_id"]),
-            location_label=str(raw_doc.get("location_label") or raw_doc["location_id"]),
-            night_date=parse_iso_date(str(raw_doc["night_date"])),
-            model_run_initialized_at=parse_iso_timestamp_ist(
-                str(raw_doc["model_run_initialized_at"]), require_explicit_tz=True
-            ),
+            location_id=loc_id,
+            location_label=str(raw_doc.get("location_label") or loc_id),
+            night_date=parsed_night,
+            model_run_initialized_at=run_init,
             forecast_availability_basis=str(raw_doc["forecast_availability_basis"]),
-            simulated_decision_at=parse_iso_timestamp_ist(
-                str(raw_doc["simulated_decision_at"]), require_explicit_tz=True
-            ),
-            retrieved_at=parse_iso_timestamp_ist(
-                str(raw_doc["retrieved_at"]), require_explicit_tz=True
-            ),
+            simulated_decision_at=sim_decision,
+            retrieved_at=retrieved_at,
             source_url=str(raw_doc.get("source_url") or ""),
             requested_models=tuple((raw_doc.get("request_params") or {}).get("models", "").split(","))
             if (raw_doc.get("request_params") or {}).get("models")
@@ -182,6 +212,8 @@ def import_replay_snapshot_file(
             summary["error"] = str(raw_doc["error"])
             summary["data_status"] = "unavailable"
     else:
+        if not isinstance(raw_doc.get("models"), dict):
+            raise ValueError("Extracted REPLAY summary must contain a 'models' mapping.")
         summary = raw_doc
 
     run_init_slug = str(summary.get("model_run_initialized_at") or "replay").replace(":", "")

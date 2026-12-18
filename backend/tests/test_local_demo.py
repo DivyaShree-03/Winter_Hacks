@@ -333,6 +333,9 @@ class TestPhase2LocalDemo(unittest.TestCase):
             dec = rec["decision"]
             dec["internal_secret"] = "SHOULD_NOT_LEAK"
             dec["individual_models"]["jma_seamless"]["chat_id"] = "999999999"
+            dec["individual_models"]["jma_seamless"]["bot_token"] = "BOT_SECRET"
+            if isinstance(dec.get("coldest_model"), dict):
+                dec["coldest_model"]["private_note"] = "SECRET_COLD_NOTE"
             store.put_decision(
                 run_id="api-detail-2",
                 decision_version="9999-12-31T00:00:00.000000Z",
@@ -340,25 +343,44 @@ class TestPhase2LocalDemo(unittest.TestCase):
                 allow_overwrite=True,
             )
 
-            resp = handle_api(
+            for route_path in ("/location/fatehpur-sikar", "/decisions"):
+                resp = handle_api(
+                    {"rawPath": route_path, "queryStringParameters": {"night_date": "2026-12-18", "mode": "TEST"}},
+                    store=store,
+                    now_fn=lambda: now_dt,
+                )
+                self.assertEqual(resp["statusCode"], 200)
+                body = json.loads(resp["body"])
+                card = body["decision"] if route_path.startswith("/location/") else body["decisions"][0]
+                self.assertIn("individual_models", card)
+                self.assertIn("jma_seamless", card["individual_models"])
+                self.assertEqual(card["individual_models"]["jma_seamless"]["risk_band"], "ELEVATED")
+                self.assertEqual(card["forecast_age_seconds"], 5400.0)
+                self.assertEqual(card["source"], "open-meteo-forecast")
+                self.assertNotIn("internal_secret", resp["body"])
+                self.assertNotIn("SHOULD_NOT_LEAK", resp["body"])
+                self.assertNotIn("999999999", resp["body"])
+                self.assertNotIn("BOT_SECRET", resp["body"])
+                self.assertNotIn("SECRET_COLD_NOTE", resp["body"])
+                self.assertNotIn("chat_id", card["individual_models"]["jma_seamless"])
+                self.assertNotIn("bot_token", card["individual_models"]["jma_seamless"])
+                if card.get("coldest_model"):
+                    self.assertNotIn("private_note", card["coldest_model"])
+
+            # Verify TEST mode decision older than 6 hours becomes STALE with score=None on API read
+            stale_test_resp = handle_api(
                 {"rawPath": "/location/fatehpur-sikar", "queryStringParameters": {"night_date": "2026-12-18", "mode": "TEST"}},
                 store=store,
-                now_fn=lambda: now_dt,
+                now_fn=lambda: datetime(2026, 12, 17, 16, 0, tzinfo=IST_TZ),  # 7h after 09:00 fetch
             )
-            self.assertEqual(resp["statusCode"], 200)
-            body = json.loads(resp["body"])
-            card = body["decision"]
-            self.assertIn("individual_models", card)
-            self.assertIn("jma_seamless", card["individual_models"])
-            self.assertEqual(card["individual_models"]["jma_seamless"]["risk_band"], "ELEVATED")
-            self.assertEqual(card["forecast_age_seconds"], 5400.0)
-            self.assertEqual(card["source"], "open-meteo-forecast")
-            self.assertNotIn("internal_secret", resp["body"])
-            self.assertNotIn("SHOULD_NOT_LEAK", resp["body"])
-            self.assertNotIn("999999999", resp["body"])
-            self.assertNotIn("chat_id", card["individual_models"]["jma_seamless"])
+            stale_test_body = json.loads(stale_test_resp["body"])
+            self.assertEqual(stale_test_body["status"], "stale")
+            self.assertEqual(stale_test_body["decision"]["decision_status"], "STALE")
+            self.assertEqual(stale_test_body["decision"]["risk_band"], "STALE")
+            self.assertIsNone(stale_test_body["decision"]["score"])
+            self.assertGreater(stale_test_body["decision"]["forecast_age_seconds"], 6 * 3600)
 
-            # Verify REPLAY snapshot import from disk/fixture works offline and preserves provenance
+            # Verify REPLAY snapshot import from disk/fixture validates inputs strictly and preserves provenance
             replay_snap = {
                 "data_mode": "REPLAY",
                 "source": "open-meteo-single-runs",
@@ -378,8 +400,42 @@ class TestPhase2LocalDemo(unittest.TestCase):
             from pathlib import Path
 
             with tempfile.TemporaryDirectory() as tmpdir:
+                # Reject malformed JSON
+                bad_json = Path(tmpdir) / "bad.json"
+                bad_json.write_text("{not json", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    import_replay_snapshot_file(store=store, snapshot_path=bad_json, now_fn=lambda: now_dt)
+
+                # Reject non-REPLAY data_mode
+                non_replay = Path(tmpdir) / "live.json"
+                non_replay.write_text(json.dumps({**replay_snap, "data_mode": "LIVE"}), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    import_replay_snapshot_file(store=store, snapshot_path=non_replay, now_fn=lambda: now_dt)
+
+                # Reject unknown location_id
+                bad_loc = Path(tmpdir) / "bad_loc.json"
+                bad_loc.write_text(json.dumps({**replay_snap, "location_id": "unknown-place"}), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    import_replay_snapshot_file(store=store, snapshot_path=bad_loc, now_fn=lambda: now_dt)
+
+                # Reject future model_run_initialized_at >= simulated_decision_at
+                future_run = Path(tmpdir) / "future_run.json"
+                future_run.write_text(
+                    json.dumps({**replay_snap, "model_run_initialized_at": "2026-12-14T12:00:00+05:30"}),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ValueError):
+                    import_replay_snapshot_file(store=store, snapshot_path=future_run, now_fn=lambda: now_dt)
+
+                # Reject missing provenance fields
+                missing_prov = Path(tmpdir) / "missing_prov.json"
+                no_basis = {k: v for k, v in replay_snap.items() if k != "forecast_availability_basis"}
+                missing_prov.write_text(json.dumps(no_basis), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    import_replay_snapshot_file(store=store, snapshot_path=missing_prov, now_fn=lambda: now_dt)
+
+                # Valid replay snapshot imports cleanly and preserves provenance
                 snap_file = Path(tmpdir) / "REPLAY_churu.json"
-                # Set explicit error so raw_response=None marks explicit unavailable without failing parse
                 replay_snap["error"] = "offline_synthetic_replay_check"
                 snap_file.write_text(json.dumps(replay_snap), encoding="utf-8")
                 imported = import_replay_snapshot_file(store=store, snapshot_path=snap_file, now_fn=lambda: now_dt)

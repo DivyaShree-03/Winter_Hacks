@@ -45,13 +45,25 @@
   box-sizing: border-box;
 }
 
+html,
 body {
   margin: 0;
+  max-width: 100%;
+  overflow-x: clip;
   font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
   background-color: var(--bg-page);
   color: var(--text-main);
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+}
+
+.loc-card,
+.detail-sheet,
+.control-panel,
+.field-control,
+.kv-value {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 code {
@@ -667,21 +679,26 @@ code {
 }
 
 .table-scroll {
+  max-width: 100%;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
 }
 
 .model-table {
   width: 100%;
+  min-width: 560px;
   border-collapse: collapse;
   font-size: 0.88rem;
+  overflow-wrap: normal;
 }
 
 .model-table th,
 .model-table td {
   text-align: left;
-  padding: 0.55rem 0.5rem;
+  padding: 0.55rem 0.6rem;
   border-bottom: 1px solid var(--bg-muted);
   vertical-align: top;
+  white-space: nowrap;
 }
 
 .model-table th {

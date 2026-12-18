@@ -94,7 +94,7 @@ def _apply_live_read_freshness(
             f"Future fetch timestamp ({fetched_ist.isoformat()}) relative to read time ({now_ist.isoformat()}).",
         )
 
-    if data_mode == "LIVE" and (
+    if data_mode in ("LIVE", "TEST") and (
         decision.get("decision_status") == "STALE"
         or age_seconds > DEFAULT_SCORING_CONFIG.max_age_seconds
     ):
