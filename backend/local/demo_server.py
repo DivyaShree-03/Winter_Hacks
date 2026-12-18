@@ -6,12 +6,15 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+from pathlib import Path
 from typing import Any, Callable
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from backend.common.openmeteo import HttpGetFn, default_http_get
+from backend.common.replay import extract_replay_night_forecast
 from backend.common.settings import IST_TZ
+from backend.common.weather import parse_iso_date, parse_iso_timestamp_ist
 from backend.handlers.alert_handler import handle_alert
 from backend.handlers.api_handler import handle_api
 from backend.handlers.fetch_handler import handle_fetch
@@ -141,6 +144,55 @@ def load_local_replay(
         "forecast_persisted": wrote_fc,
         "score": score_res,
     }
+
+
+def import_replay_snapshot_file(
+    *,
+    store: SQLitePersistenceStore,
+    snapshot_path: Path,
+    now_fn: Callable[[], datetime] = lambda: datetime.now(IST_TZ),
+) -> dict[str, Any]:
+    """Import a saved Gate 3 REPLAY snapshot JSON (or already-extracted summary) into SQLite."""
+    raw_doc = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    if not isinstance(raw_doc, dict) or raw_doc.get("data_mode") != "REPLAY":
+        raise ValueError(f"Expected REPLAY snapshot/summary JSON at {snapshot_path}.")
+
+    if "raw_response" in raw_doc:
+        summary = extract_replay_night_forecast(
+            payload=None if raw_doc.get("error") else raw_doc.get("raw_response"),
+            location_id=str(raw_doc["location_id"]),
+            location_label=str(raw_doc.get("location_label") or raw_doc["location_id"]),
+            night_date=parse_iso_date(str(raw_doc["night_date"])),
+            model_run_initialized_at=parse_iso_timestamp_ist(
+                str(raw_doc["model_run_initialized_at"]), require_explicit_tz=True
+            ),
+            forecast_availability_basis=str(raw_doc["forecast_availability_basis"]),
+            simulated_decision_at=parse_iso_timestamp_ist(
+                str(raw_doc["simulated_decision_at"]), require_explicit_tz=True
+            ),
+            retrieved_at=parse_iso_timestamp_ist(
+                str(raw_doc["retrieved_at"]), require_explicit_tz=True
+            ),
+            source_url=str(raw_doc.get("source_url") or ""),
+            requested_models=tuple((raw_doc.get("request_params") or {}).get("models", "").split(","))
+            if (raw_doc.get("request_params") or {}).get("models")
+            else ("jma_seamless", "ecmwf_ifs025", "icon_seamless", "gfs_seamless"),
+        )
+        if raw_doc.get("error"):
+            summary["error"] = str(raw_doc["error"])
+            summary["data_status"] = "unavailable"
+    else:
+        summary = raw_doc
+
+    run_init_slug = str(summary.get("model_run_initialized_at") or "replay").replace(":", "")
+    ret_slug = str(summary.get("retrieved_at") or "").replace(":", "")
+    run_id = f"REPLAY-{summary['night_date']}-{summary['location_id']}-{run_init_slug}-{ret_slug}"
+    return load_local_replay(
+        store=store,
+        replay_summary=summary,
+        run_id=run_id,
+        now_fn=now_fn,
+    )
 
 
 def create_local_api_server(

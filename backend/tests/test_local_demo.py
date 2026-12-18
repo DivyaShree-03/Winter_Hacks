@@ -12,8 +12,14 @@ import urllib.error
 import urllib.request
 
 from backend.common.settings import IST_TZ, REPO_ROOT, REQUESTED_MODELS
+from backend.handlers.api_handler import handle_api
 from backend.handlers.telegram_webhook import handle_webhook
-from backend.local.demo_server import create_local_api_server, load_local_replay, run_local_pipeline
+from backend.local.demo_server import (
+    create_local_api_server,
+    import_replay_snapshot_file,
+    load_local_replay,
+    run_local_pipeline,
+)
 from backend.local.sqlite_store import SQLitePersistenceStore
 
 SYNTHETIC_FIXTURE = REPO_ROOT / "backend" / "tests" / "fixtures" / "synthetic_openmeteo_multi.json"
@@ -299,6 +305,95 @@ class TestPhase2LocalDemo(unittest.TestCase):
                     now_fn=lambda: now_dt + timedelta(minutes=2),
                 )
                 self.assertFalse(store.get_subscriber("sqlite-sub-2")["enabled"])
+        finally:
+            store.close()
+
+    def test_public_api_allowlists_individual_models_freshness_and_replay_provenance(self) -> None:
+        store = SQLitePersistenceStore(":memory:")
+        try:
+            now_dt = datetime(2026, 12, 17, 10, 30, tzinfo=IST_TZ)
+            # Run TEST pipeline so full individual_models are persisted in SQLite.
+            cold_json = json.dumps(_four_model_cold_fixture())
+            run_local_pipeline(
+                store=store,
+                mode="TEST",
+                night_date="2026-12-18",
+                run_id="api-detail-1",
+                location_ids=["fatehpur-sikar"],
+                http_get=lambda _u, _t: (200, cold_json),
+                now_fn=lambda: datetime(2026, 12, 17, 9, 0, tzinfo=IST_TZ),
+            )
+            # Inject an unexpected sensitive-looking key inside stored model & decision to verify strict allowlist!
+            rec = store.get_decision_record(
+                night_date="2026-12-18",
+                location_id="fatehpur-sikar",
+                data_mode="TEST",
+            )
+            assert rec is not None
+            dec = rec["decision"]
+            dec["internal_secret"] = "SHOULD_NOT_LEAK"
+            dec["individual_models"]["jma_seamless"]["chat_id"] = "999999999"
+            store.put_decision(
+                run_id="api-detail-2",
+                decision_version="9999-12-31T00:00:00.000000Z",
+                decision=dec,
+                allow_overwrite=True,
+            )
+
+            resp = handle_api(
+                {"rawPath": "/location/fatehpur-sikar", "queryStringParameters": {"night_date": "2026-12-18", "mode": "TEST"}},
+                store=store,
+                now_fn=lambda: now_dt,
+            )
+            self.assertEqual(resp["statusCode"], 200)
+            body = json.loads(resp["body"])
+            card = body["decision"]
+            self.assertIn("individual_models", card)
+            self.assertIn("jma_seamless", card["individual_models"])
+            self.assertEqual(card["individual_models"]["jma_seamless"]["risk_band"], "ELEVATED")
+            self.assertEqual(card["forecast_age_seconds"], 5400.0)
+            self.assertEqual(card["source"], "open-meteo-forecast")
+            self.assertNotIn("internal_secret", resp["body"])
+            self.assertNotIn("SHOULD_NOT_LEAK", resp["body"])
+            self.assertNotIn("999999999", resp["body"])
+            self.assertNotIn("chat_id", card["individual_models"]["jma_seamless"])
+
+            # Verify REPLAY snapshot import from disk/fixture works offline and preserves provenance
+            replay_snap = {
+                "data_mode": "REPLAY",
+                "source": "open-meteo-single-runs",
+                "source_url": "https://single-runs-api.open-meteo.com/v1/forecast?run=2026-12-13T18:00",
+                "request_params": {"models": "jma_seamless,ecmwf_ifs025,icon_seamless,gfs_seamless"},
+                "location_id": "churu-churu",
+                "location_label": "Churu",
+                "night_date": "2026-12-15",
+                "model_run_initialized_at": "2026-12-13T18:00:00+00:00",
+                "forecast_availability_basis": "assumed_from_init_plus_margin_hours:6.0h",
+                "simulated_decision_at": "2026-12-14T09:00:00+05:30",
+                "retrieved_at": now_dt.isoformat(),
+                "error": None,
+                "raw_response": None,
+            }
+            import tempfile
+            from pathlib import Path
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                snap_file = Path(tmpdir) / "REPLAY_churu.json"
+                # Set explicit error so raw_response=None marks explicit unavailable without failing parse
+                replay_snap["error"] = "offline_synthetic_replay_check"
+                snap_file.write_text(json.dumps(replay_snap), encoding="utf-8")
+                imported = import_replay_snapshot_file(store=store, snapshot_path=snap_file, now_fn=lambda: now_dt)
+                self.assertTrue(imported["forecast_persisted"])
+
+            rep_resp = handle_api(
+                {"rawPath": "/location/churu-churu", "queryStringParameters": {"night_date": "2026-12-15", "mode": "REPLAY"}},
+                store=store,
+                now_fn=lambda: now_dt,
+            )
+            rep_card = json.loads(rep_resp["body"])["decision"]
+            self.assertEqual(rep_card["data_mode"], "REPLAY")
+            self.assertEqual(rep_card["model_run_initialized_at"], "2026-12-13T18:00:00+00:00")
+            self.assertIn("assumed_from_init_plus_margin_hours", rep_card["forecast_availability_basis"])
         finally:
             store.close()
 

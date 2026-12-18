@@ -109,28 +109,88 @@ def _apply_live_read_freshness(
             "Check official local guidance."
         )
         return updated
-    return decision
+
+    updated = dict(decision)
+    updated["forecast_age_seconds"] = round(age_seconds, 3)
+    return updated
+
+
+_PUBLIC_MODEL_FIELDS = (
+    "model_id",
+    "status",
+    "score",
+    "risk_band",
+    "min_temp_c",
+    "min_temp_at",
+    "dew_point_at_min_temp_c",
+    "mean_cloud_cover_pct",
+    "wind_speed_at_min_temp_kmh",
+    "unavailable_reason",
+)
+
+
+def _public_individual_models(raw_models: Any) -> dict[str, dict[str, Any]]:
+    """Allowlist only public-safe per-model fields from persisted scoring results."""
+    if not isinstance(raw_models, dict):
+        return {}
+    cleaned: dict[str, dict[str, Any]] = {}
+    for model_id, entry in raw_models.items():
+        if not isinstance(entry, dict):
+            continue
+        cleaned[str(model_id)] = {
+            field: entry.get(field) for field in _PUBLIC_MODEL_FIELDS if field in entry
+        }
+    return cleaned
+
+
+def _public_coldest_model(raw_coldest: Any) -> dict[str, Any] | None:
+    if not isinstance(raw_coldest, dict):
+        return None
+    allowed = ("model_id", "min_temp_c", "min_temp_at", "score", "risk_band")
+    return {field: raw_coldest.get(field) for field in allowed if field in raw_coldest}
 
 
 def _public_decision_card(decision: dict[str, Any]) -> dict[str, Any]:
-    """Return public-safe fields matching ARCHITECTURE.md API contract."""
-    return {
+    """Return explicitly allowlisted public-safe fields matching ARCHITECTURE.md API contract."""
+    data_mode = decision.get("data_mode")
+    default_source = (
+        "open-meteo-single-runs" if data_mode == "REPLAY" else "open-meteo-forecast"
+    )
+    card: dict[str, Any] = {
         "location_id": decision.get("location_id"),
         "location_label": decision.get("location_label"),
         "night_date": decision.get("night_date"),
-        "data_mode": decision.get("data_mode"),
+        "data_mode": data_mode,
         "decision_status": decision.get("decision_status"),
         "risk_band": decision.get("risk_band"),
         "score": decision.get("score"),
         "candidate_score": decision.get("candidate_score"),
+        "min_model_temp_c": decision.get("min_model_temp_c"),
+        "max_model_temp_c": decision.get("max_model_temp_c"),
         "model_spread_c": decision.get("model_spread_c"),
+        "coldest_model": _public_coldest_model(decision.get("coldest_model")),
         "available_models": decision.get("available_models"),
         "missing_models": decision.get("missing_models"),
+        "individual_models": _public_individual_models(decision.get("individual_models")),
         "reasons": decision.get("reasons"),
         "advisory": decision.get("advisory"),
         "fetched_at": decision.get("fetched_at"),
         "evaluated_at": decision.get("evaluated_at"),
+        "forecast_age_seconds": decision.get("forecast_age_seconds"),
+        "scoring_config_version": decision.get("scoring_config_version"),
+        "source": decision.get("source") or default_source,
     }
+    if data_mode == "REPLAY":
+        for replay_key in (
+            "model_run_initialized_at",
+            "forecast_availability_basis",
+            "simulated_decision_at",
+            "retrieved_at",
+            "source_url",
+        ):
+            if replay_key in decision:
+                card[replay_key] = decision.get(replay_key)
+    return card
 
 
 def _aggregate_read_status(cards: list[dict[str, Any]]) -> str:
@@ -179,7 +239,13 @@ def handle_api(
             {
                 "status": "ok",
                 "locations": [
-                    {"id": loc.id, "label": loc.label, "district": loc.district, "state": loc.state}
+                    {
+                        "id": loc.id,
+                        "label": loc.label,
+                        "district": loc.district,
+                        "state": loc.state,
+                        "coordinate_source": loc.coordinate_source,
+                    }
                     for loc in locs
                 ],
             },

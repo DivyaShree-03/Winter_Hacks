@@ -8,7 +8,11 @@ from pathlib import Path
 import signal
 import sys
 
-from backend.local.demo_server import create_local_api_server, run_local_pipeline
+from backend.local.demo_server import (
+    create_local_api_server,
+    import_replay_snapshot_file,
+    run_local_pipeline,
+)
 from backend.local.sqlite_store import DEFAULT_LOCAL_DB_PATH, SQLitePersistenceStore
 
 
@@ -35,6 +39,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--db", type=Path, default=DEFAULT_LOCAL_DB_PATH)
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8000)
+
+    p_rep = sub.add_parser(
+        "import-replay",
+        help="Import validated Gate 3 REPLAY snapshot JSON files into local SQLite.",
+    )
+    p_rep.add_argument("--db", type=Path, default=DEFAULT_LOCAL_DB_PATH)
+    p_rep.add_argument(
+        "--path",
+        type=Path,
+        required=True,
+        help="Path to a REPLAY JSON file or directory tree containing REPLAY_*.json snapshots.",
+    )
 
     return parser
 
@@ -75,6 +91,22 @@ def main(argv: list[str] | None = None) -> int:
                 pass
             finally:
                 server.server_close()
+            return 0
+
+        if args.command == "import-replay":
+            target: Path = args.path
+            files = (
+                [target]
+                if target.is_file()
+                else sorted(target.rglob("REPLAY_*.json"))
+            )
+            if not files:
+                raise FileNotFoundError(f"No REPLAY snapshot files found under {target}.")
+            imported = [
+                import_replay_snapshot_file(store=store, snapshot_path=fp)
+                for fp in files
+            ]
+            print(json.dumps({"imported_count": len(imported), "results": imported}, indent=2))
             return 0
     finally:
         store.close()
