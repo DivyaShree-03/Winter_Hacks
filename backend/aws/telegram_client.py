@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 import os
 import re
 import socket
@@ -16,6 +17,7 @@ TELEGRAM_API_BASE = "https://api.telegram.org"
 DEFAULT_TELEGRAM_TIMEOUT_SECONDS = 10.0
 DEFAULT_TELEGRAM_MAX_RETRIES = 2
 MAX_RETRY_AFTER_SECONDS = 10.0
+MAX_TOTAL_RETRY_DELAY_SECONDS = 15.0
 
 HttpPostFn = Callable[[str, dict[str, Any], float], tuple[int, str]]
 SleepFn = Callable[[float], None]
@@ -120,20 +122,33 @@ def _extract_retry_after(body: str) -> float | None:
         parsed = json.loads(body)
     except json.JSONDecodeError:
         return None
-    params = parsed.get("parameters")
-    if isinstance(params, dict) and isinstance(params.get("retry_after"), (int, float)):
-        return max(0.0, min(float(params["retry_after"]), MAX_RETRY_AFTER_SECONDS))
+    params = parsed.get("parameters") if isinstance(parsed, dict) else None
+    if isinstance(params, dict):
+        raw_ra = params.get("retry_after")
+        if isinstance(raw_ra, (int, float)) and not isinstance(raw_ra, bool):
+            val = float(raw_ra)
+            if math.isfinite(val):
+                return max(0.0, val)
     return None
 
 
 def _is_pre_send_network_error(exc: Exception) -> bool:
-    """Return True only when failure clearly occurred before Telegram accepted the request."""
+    """Return True only when failure provably occurred before Telegram accepted the connection/request."""
     if isinstance(exc, urllib.error.URLError):
         reason = exc.reason
-        if isinstance(reason, (TimeoutError, socket.timeout)):
+        if isinstance(
+            reason,
+            (
+                TimeoutError,
+                socket.timeout,
+                ConnectionResetError,
+                BrokenPipeError,
+                ConnectionAbortedError,
+            ),
+        ):
             return False
-        return isinstance(reason, (socket.gaierror, ConnectionRefusedError, OSError))
-    return isinstance(exc, ConnectionRefusedError)
+        return isinstance(reason, (socket.gaierror, ConnectionRefusedError))
+    return isinstance(exc, (socket.gaierror, ConnectionRefusedError))
 
 
 def send_telegram_message(
@@ -144,9 +159,11 @@ def send_telegram_message(
     http_post: HttpPostFn = default_http_post,
     timeout: float = DEFAULT_TELEGRAM_TIMEOUT_SECONDS,
     max_retries: int = DEFAULT_TELEGRAM_MAX_RETRIES,
+    max_retry_delay: float = MAX_RETRY_AFTER_SECONDS,
+    max_total_retry_delay: float = MAX_TOTAL_RETRY_DELAY_SECONDS,
     sleep_fn: SleepFn = time.sleep,
 ) -> TelegramSendResult:
-    """Send a Telegram message with 403 opt-out, 429 bounded retry, and UNKNOWN ambiguity handling."""
+    """Send a Telegram message with 403 opt-out, bounded 429 retry, and UNKNOWN ambiguity hold."""
     if not bot_token or not str(chat_id).strip():
         return TelegramSendResult(outcome="FAILED", error="missing_token_or_chat_id", attempts=0)
 
@@ -158,19 +175,22 @@ def send_telegram_message(
     }
 
     max_attempts = 1 + max(0, max_retries)
+    total_slept = 0.0
     for attempt in range(1, max_attempts + 1):
         try:
             status, body = http_post(url, payload, timeout)
         except Exception as exc:
-            # Timeout after POST transmission or ambiguous socket error -> hold as UNKNOWN (never auto-resend).
+            # Ambiguous transport error (timeout, ConnectionResetError, BrokenPipeError, SSL/EOF, OSError) -> UNKNOWN.
             if isinstance(exc, (TimeoutError, socket.timeout)) or not _is_pre_send_network_error(exc):
                 return TelegramSendResult(
                     outcome="UNKNOWN",
                     error=f"ambiguous_transport_error:{type(exc).__name__}",
                     attempts=attempt,
                 )
-            if attempt < max_attempts:
-                sleep_fn(min(2.0 ** (attempt - 1), MAX_RETRY_AFTER_SECONDS))
+            delay = min(2.0 ** (attempt - 1), max_retry_delay)
+            if attempt < max_attempts and total_slept + delay <= max_total_retry_delay:
+                sleep_fn(delay)
+                total_slept += delay
                 continue
             return TelegramSendResult(
                 outcome="FAILED",
@@ -219,11 +239,22 @@ def send_telegram_message(
             )
 
         if status == 429:
-            retry_after = _extract_retry_after(body)
-            if retry_after is None:
-                retry_after = float(min(2 ** (attempt - 1), int(MAX_RETRY_AFTER_SECONDS)))
-            if attempt < max_attempts:
-                sleep_fn(retry_after)
+            explicit_retry_after = _extract_retry_after(body)
+            if explicit_retry_after is not None and explicit_retry_after > max_retry_delay:
+                return TelegramSendResult(
+                    outcome="FAILED",
+                    http_status=429,
+                    error=f"telegram_429_retry_after_exceeds_bound:{int(explicit_retry_after)}s",
+                    attempts=attempt,
+                )
+            delay = (
+                explicit_retry_after
+                if explicit_retry_after is not None
+                else min(float(2 ** (attempt - 1)), max_retry_delay)
+            )
+            if attempt < max_attempts and total_slept + delay <= max_total_retry_delay:
+                sleep_fn(delay)
+                total_slept += delay
                 continue
             return TelegramSendResult(
                 outcome="FAILED",

@@ -141,10 +141,32 @@ class PersistenceStore(Protocol):
         data_mode: str = "LIVE",
     ) -> list[dict[str, Any]]: ...
     def get_subscriber(self, chat_id: str) -> dict[str, Any] | None: ...
-    def put_subscriber(self, subscriber: dict[str, Any]) -> None: ...
-    def disable_subscriber(self, chat_id: str, *, disabled_at: str, reason: str) -> None: ...
+    def put_subscriber(
+        self,
+        subscriber: dict[str, Any],
+        *,
+        enforce_monotonic: bool = False,
+    ) -> bool: ...
+    def disable_subscriber(
+        self,
+        chat_id: str,
+        *,
+        disabled_at: str,
+        reason: str,
+        event_at: str | None = None,
+        update_id: int | None = None,
+        enforce_monotonic: bool = False,
+    ) -> bool: ...
     def list_enabled_subscribers_for_location(self, location_id: str) -> list[dict[str, Any]]: ...
-    def claim_webhook_update(self, update_id: int, *, received_at: str) -> bool: ...
+    def claim_webhook_update(
+        self,
+        update_id: int,
+        *,
+        received_at: str,
+        lease_expires_at: str | None = None,
+    ) -> bool: ...
+    def complete_webhook_update(self, update_id: int, *, completed_at: str) -> None: ...
+    def release_webhook_update(self, update_id: int, *, released_at: str) -> None: ...
     def claim_delivery_attempt(
         self,
         *,
@@ -450,14 +472,52 @@ class DynamoPersistenceStore:
         item = resp.get("Item")
         return from_dynamodb_value(item) if item is not None else None
 
-    def put_subscriber(self, subscriber: dict[str, Any]) -> None:
-        """Persist subscriber state; omit None location_id so sparse GSI stays clean."""
+    def put_subscriber(
+        self,
+        subscriber: dict[str, Any],
+        *,
+        enforce_monotonic: bool = False,
+    ) -> bool:
+        """Persist subscriber state; enforce monotonic ordering when requested and keep sparse GSI clean."""
         table = self._require_subscribers()
         clean = {k: v for k, v in subscriber.items() if not (k == "location_id" and not v)}
         clean["chat_id"] = str(clean["chat_id"])
-        table.put_item(Item=to_dynamodb_value(clean))
+        item = to_dynamodb_value(clean)
+        if not enforce_monotonic:
+            table.put_item(Item=item)
+            return True
 
-    def disable_subscriber(self, chat_id: str, *, disabled_at: str, reason: str) -> None:
+        event_at = str(clean.get("last_event_at") or "")
+        update_id = clean.get("last_update_id")
+        if not event_at or not isinstance(update_id, int):
+            raise ValueError("Monotonic subscriber write requires 'last_event_at' and integer 'last_update_id'.")
+        try:
+            table.put_item(
+                Item=item,
+                ConditionExpression=(
+                    "attribute_not_exists(chat_id) "
+                    "OR attribute_not_exists(last_event_at) "
+                    "OR last_event_at < :ev "
+                    "OR (last_event_at = :ev AND (attribute_not_exists(last_update_id) OR last_update_id < :uid))"
+                ),
+                ExpressionAttributeValues=to_dynamodb_value({":ev": event_at, ":uid": int(update_id)}),
+            )
+            return True
+        except Exception as exc:
+            if _is_conditional_check_failed(exc):
+                return False
+            raise
+
+    def disable_subscriber(
+        self,
+        chat_id: str,
+        *,
+        disabled_at: str,
+        reason: str,
+        event_at: str | None = None,
+        update_id: int | None = None,
+        enforce_monotonic: bool = False,
+    ) -> bool:
         """Immediately disable a subscriber (used on /stop or Telegram 403)."""
         existing = self.get_subscriber(str(chat_id)) or {"chat_id": str(chat_id), "chat_type": "private"}
         updated = dict(existing)
@@ -467,7 +527,11 @@ class DynamoPersistenceStore:
         updated["opted_out_at"] = disabled_at
         updated["disabled_reason"] = reason
         updated["updated_at"] = disabled_at
-        self.put_subscriber(updated)
+        if event_at is not None:
+            updated["last_event_at"] = event_at
+        if update_id is not None:
+            updated["last_update_id"] = int(update_id)
+        return self.put_subscriber(updated, enforce_monotonic=enforce_monotonic)
 
     def list_enabled_subscribers_for_location(self, location_id: str) -> list[dict[str, Any]]:
         """Query subscribers GSI by-location and filter to enabled consenting private chats."""
@@ -485,14 +549,23 @@ class DynamoPersistenceStore:
                 subscribers.append(item)
         return sorted(subscribers, key=lambda row: str(row["chat_id"]))
 
-    def claim_webhook_update(self, update_id: int, *, received_at: str) -> bool:
-        """Conditionally claim a Telegram update_id to prevent duplicate webhook processing."""
+    def claim_webhook_update(
+        self,
+        update_id: int,
+        *,
+        received_at: str,
+        lease_expires_at: str | None = None,
+    ) -> bool:
+        """Conditionally claim a Telegram update_id with a recoverable PROCESSING lease."""
         table = self._require_deliveries()
+        lease_until = lease_expires_at or received_at
         item = to_dynamodb_value(
             {
                 "night_date_location_id": "WEBHOOK_UPDATE",
                 "chat_id": str(update_id),
                 "update_id": int(update_id),
+                "webhook_status": "PROCESSING",
+                "lease_expires_at": lease_until,
                 "received_at": received_at,
             }
         )
@@ -500,14 +573,64 @@ class DynamoPersistenceStore:
             table.put_item(
                 Item=item,
                 ConditionExpression=(
-                    "attribute_not_exists(night_date_location_id) AND attribute_not_exists(chat_id)"
+                    "attribute_not_exists(night_date_location_id) "
+                    "OR (webhook_status = :processing AND lease_expires_at <= :now_iso)"
                 ),
+                ExpressionAttributeValues={
+                    ":processing": "PROCESSING",
+                    ":now_iso": received_at,
+                },
             )
             return True
         except Exception as exc:
             if _is_conditional_check_failed(exc):
                 return False
             raise
+
+    def complete_webhook_update(self, update_id: int, *, completed_at: str) -> None:
+        """Mark claimed webhook update_id COMPLETED so retries ignore duplicate deliveries."""
+        table = self._require_deliveries()
+        item = to_dynamodb_value(
+            {
+                "night_date_location_id": "WEBHOOK_UPDATE",
+                "chat_id": str(update_id),
+                "update_id": int(update_id),
+                "webhook_status": "COMPLETED",
+                "completed_at": completed_at,
+            }
+        )
+        try:
+            table.put_item(
+                Item=item,
+                ConditionExpression="attribute_not_exists(night_date_location_id) OR webhook_status = :processing",
+                ExpressionAttributeValues={":processing": "PROCESSING"},
+            )
+        except Exception as exc:
+            if not _is_conditional_check_failed(exc):
+                raise
+
+    def release_webhook_update(self, update_id: int, *, released_at: str) -> None:
+        """Expire a PROCESSING webhook lease on transient failure so Telegram retries recover."""
+        table = self._require_deliveries()
+        item = to_dynamodb_value(
+            {
+                "night_date_location_id": "WEBHOOK_UPDATE",
+                "chat_id": str(update_id),
+                "update_id": int(update_id),
+                "webhook_status": "PROCESSING",
+                "lease_expires_at": released_at,
+                "released_at": released_at,
+            }
+        )
+        try:
+            table.put_item(
+                Item=item,
+                ConditionExpression="webhook_status = :processing",
+                ExpressionAttributeValues={":processing": "PROCESSING"},
+            )
+        except Exception as exc:
+            if not _is_conditional_check_failed(exc):
+                raise
 
     def get_delivery_record(
         self,

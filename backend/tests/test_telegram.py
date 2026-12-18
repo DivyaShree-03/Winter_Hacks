@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from backend.aws.dynamo import DynamoPersistenceStore, from_dynamodb_value, to_dynamodb_value
-from backend.aws.telegram_client import sanitize_telegram_error
+from backend.aws.telegram_client import sanitize_telegram_error, send_telegram_message
 from backend.common.settings import IST_TZ, REPO_ROOT, REQUESTED_MODELS
 from backend.handlers.alert_handler import handle_alert
 from backend.handlers.fetch_handler import handle_fetch
@@ -44,7 +44,29 @@ class _Gate5Table:
         existing = self.rows.get(k)
         vals = ExpressionAttributeValues or {}
 
-        if ConditionExpression and "attribute_not_exists" in ConditionExpression and "OR" not in ConditionExpression:
+        if ConditionExpression and "webhook_status = :processing AND lease_expires_at <= :now_iso" in ConditionExpression:
+            if existing is not None:
+                if not (
+                    existing.get("webhook_status") == vals.get(":processing")
+                    and str(existing.get("lease_expires_at") or "") <= str(vals.get(":now_iso") or "")
+                ):
+                    raise _CondFail()
+        elif ConditionExpression and "last_event_at < :ev" in ConditionExpression:
+            if existing is not None and existing.get("last_event_at") is not None:
+                ex_ev = str(existing.get("last_event_at"))
+                new_ev = str(vals.get(":ev"))
+                ex_uid = existing.get("last_update_id")
+                new_uid = vals.get(":uid")
+                newer = ex_ev < new_ev or (ex_ev == new_ev and (ex_uid is None or ex_uid < new_uid))
+                if not newer:
+                    raise _CondFail()
+        elif ConditionExpression and "attribute_not_exists(night_date_location_id) OR webhook_status = :processing" in ConditionExpression:
+            if existing is not None and existing.get("webhook_status") != vals.get(":processing"):
+                raise _CondFail()
+        elif ConditionExpression == "webhook_status = :processing":
+            if existing is None or existing.get("webhook_status") != vals.get(":processing"):
+                raise _CondFail()
+        elif ConditionExpression and "attribute_not_exists" in ConditionExpression and "OR" not in ConditionExpression:
             if existing is not None:
                 raise _CondFail()
         elif ConditionExpression == "run_id = :run_id":
@@ -944,6 +966,303 @@ class TestGate5ATelegram(unittest.TestCase):
         )
         self.assertEqual(new_plan.resolved_scheduler_state, "DISABLED")
         self.assertEqual(new_plan.resolved_delivery_enabled, "false")
+
+    def test_recoverable_stop_processing_and_delayed_subscription_ordering(self) -> None:
+        store, _ = _make_gate5_store()
+        env_vars = {
+            "TELEGRAM_WEBHOOK_SECRET_SSM_PARAM": "/pala/dev/telegram/webhook_secret",
+            "TELEGRAM_BOT_TOKEN_SSM_PARAM": "/pala/dev/telegram/bot_token",
+        }
+        sent: list[dict] = []
+
+        def fake_post(_url: str, payload: dict, _timeout: float) -> tuple[int, str]:
+            sent.append(payload)
+            return 200, json.dumps({"ok": True, "result": {"message_id": len(sent)}})
+
+        t_1000 = int(datetime(2026, 12, 17, 10, 0, tzinfo=IST_TZ).timestamp())
+        t_1005 = int(datetime(2026, 12, 17, 10, 5, tzinfo=IST_TZ).timestamp())
+        t_1010 = int(datetime(2026, 12, 17, 10, 10, tzinfo=IST_TZ).timestamp())
+
+        with patch.dict(os.environ, env_vars, clear=False):
+            # 1) User subscribes at 10:00 IST.
+            r_sub = handle_webhook(
+                _webhook_event(
+                    {"update_id": 801, "message": {"chat": {"id": 8100, "type": "private"}, "date": t_1000, "text": "/location fatehpur-sikar"}}
+                ),
+                store=store,
+                http_post=fake_post,
+                secret_loader=_secret_loader,
+                now_fn=lambda: datetime(2026, 12, 17, 10, 0, tzinfo=IST_TZ),
+            )
+            self.assertEqual(r_sub["statusCode"], 200)
+            self.assertTrue(store.get_subscriber("8100")["enabled"])
+
+            # 2) User sends /stop at 10:05 IST, but disable_subscriber transiently fails once!
+            orig_disable = store.disable_subscriber
+            fail_once = {"done": False}
+
+            def flaky_disable(*args: object, **kwargs: object) -> bool:
+                if not fail_once["done"]:
+                    fail_once["done"] = True
+                    raise RuntimeError("transient DynamoDB write timeout")
+                return orig_disable(*args, **kwargs)  # type: ignore[arg-type]
+
+            store.disable_subscriber = flaky_disable  # type: ignore[method-assign]
+            stop_ev = _webhook_event(
+                {"update_id": 802, "message": {"chat": {"id": 8100, "type": "private"}, "date": t_1005, "text": "/stop"}}
+            )
+            r_stop_err = handle_webhook(
+                stop_ev,
+                store=store,
+                http_post=fake_post,
+                secret_loader=_secret_loader,
+                now_fn=lambda: datetime(2026, 12, 17, 10, 5, tzinfo=IST_TZ),
+            )
+            self.assertEqual(r_stop_err["statusCode"], 500)
+            self.assertTrue(store.get_subscriber("8100")["enabled"])
+
+            # Retry of the SAME update_id=802 MUST recover (not be dropped as duplicate_ignored)!
+            r_stop_ok = handle_webhook(
+                stop_ev,
+                store=store,
+                http_post=fake_post,
+                secret_loader=_secret_loader,
+                now_fn=lambda: datetime(2026, 12, 17, 10, 6, tzinfo=IST_TZ),
+            )
+            self.assertEqual(r_stop_ok["statusCode"], 200)
+            self.assertEqual(json.loads(r_stop_ok["body"])["action"], "unsubscribed")
+            self.assertFalse(store.get_subscriber("8100")["enabled"])
+
+            # Duplicate retry after completion is ignored cleanly.
+            r_stop_dup = handle_webhook(
+                stop_ev,
+                store=store,
+                http_post=fake_post,
+                secret_loader=_secret_loader,
+                now_fn=lambda: datetime(2026, 12, 17, 10, 6, 10, tzinfo=IST_TZ),
+            )
+            self.assertEqual(json.loads(r_stop_dup["body"])["status"], "duplicate_ignored")
+
+            # 3) Delayed earlier /location (sent 10:00, delivered 10:07) must NOT resurrect stopped user!
+            r_delayed_loc = handle_webhook(
+                _webhook_event(
+                    {"update_id": 800, "message": {"chat": {"id": 8100, "type": "private"}, "date": t_1000, "text": "/location churu-churu"}}
+                ),
+                store=store,
+                http_post=fake_post,
+                secret_loader=_secret_loader,
+                now_fn=lambda: datetime(2026, 12, 17, 10, 7, tzinfo=IST_TZ),
+            )
+            self.assertEqual(json.loads(r_delayed_loc["body"])["action"], "stale_subscription_ignored")
+            self.assertFalse(store.get_subscriber("8100")["enabled"])
+
+            # 4) Newer /location at 10:10 re-subscribes; delayed earlier /stop (date=10:05) must NOT disable it!
+            r_resub = handle_webhook(
+                _webhook_event(
+                    {"update_id": 805, "message": {"chat": {"id": 8100, "type": "private"}, "date": t_1010, "text": "/location nagaur-nagaur"}}
+                ),
+                store=store,
+                http_post=fake_post,
+                secret_loader=_secret_loader,
+                now_fn=lambda: datetime(2026, 12, 17, 10, 10, tzinfo=IST_TZ),
+            )
+            self.assertEqual(json.loads(r_resub["body"])["action"], "location_subscribed")
+            r_delayed_stop = handle_webhook(
+                _webhook_event(
+                    {"update_id": 803, "message": {"chat": {"id": 8100, "type": "private"}, "date": t_1005, "text": "/stop"}}
+                ),
+                store=store,
+                http_post=fake_post,
+                secret_loader=_secret_loader,
+                now_fn=lambda: datetime(2026, 12, 17, 10, 11, tzinfo=IST_TZ),
+            )
+            self.assertEqual(json.loads(r_delayed_stop["body"])["action"], "stale_subscription_ignored")
+            self.assertTrue(store.get_subscriber("8100")["enabled"])
+            self.assertEqual(store.get_subscriber("8100")["location_id"], "nagaur-nagaur")
+
+    def test_alert_revalidates_location_consent_eligibility_and_freshness_before_send(self) -> None:
+        store, res = _make_gate5_store()
+        _seed_live_decision(res, location_id="fatehpur-sikar", risk_band="ELEVATED", score=85.0, alert_eligible=True)
+        # Seed GSI discrepancy: subscriber switched location to nagaur-nagaur, but stale GSI still returns them for fatehpur!
+        store.put_subscriber(
+            {"chat_id": "8201", "chat_type": "private", "location_id": "nagaur-nagaur", "enabled": True, "consent_given": True}
+        )
+        store.put_subscriber(
+            {"chat_id": "8202", "chat_type": "private", "location_id": "fatehpur-sikar", "enabled": True, "consent_given": True}
+        )
+        store.list_enabled_subscribers_for_location = lambda loc_id: (  # type: ignore[method-assign]
+            [{"chat_id": "8201", "location_id": "fatehpur-sikar", "enabled": True, "consent_given": True},
+             {"chat_id": "8202", "location_id": "fatehpur-sikar", "enabled": True, "consent_given": True}]
+            if loc_id == "fatehpur-sikar" else []
+        )
+
+        sent_chats: list[str] = []
+
+        def fake_post(_url: str, payload: dict, _timeout: float) -> tuple[int, str]:
+            sent_chats.append(str(payload["chat_id"]))
+            return 200, json.dumps({"ok": True, "result": {"message_id": len(sent_chats)}})
+
+        # Advance time right after 8202 acquires its SENDING claim, crossing the >6h stale threshold before HTTP POST!
+        clock = {"now": datetime(2026, 12, 17, 10, 0, tzinfo=IST_TZ)}
+        orig_claim = store.claim_delivery_attempt
+
+        def claim_and_advance_clock(**kwargs: object) -> tuple[bool, str]:
+            res_claim = orig_claim(**kwargs)  # type: ignore[arg-type]
+            if str(kwargs.get("chat_id")) == "8202":
+                clock["now"] = datetime(2026, 12, 17, 15, 5, tzinfo=IST_TZ)  # >6h after 09:00 fetched_at!
+            return res_claim
+
+        store.claim_delivery_attempt = claim_and_advance_clock  # type: ignore[method-assign]
+
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN_SSM_PARAM": "/pala/dev/telegram/bot_token"}):
+            res_alert = handle_alert(
+                {"night_date": "2026-12-18", "mode": "LIVE", "run_id": "reval-1", "location_ids": ["fatehpur-sikar"]},
+                store=store,
+                http_post=fake_post,
+                secret_loader=_secret_loader,
+                now_fn=lambda: clock["now"],
+                delivery_enabled=True,
+            )
+        # 8201 skipped because current subscriber location is nagaur-nagaur;
+        # 8202 aborted post-claim because decision became stale mid-run; NO dangling SENDING lease!
+        self.assertEqual(sent_chats, [])
+        self.assertEqual(res_alert["sent_count"], 0)
+        self.assertEqual(res_alert["skipped_count"], 2)
+        self.assertEqual(res_alert["outcome_counts"].get("skipped_location_changed"), 1)
+        self.assertEqual(res_alert["outcome_counts"].get("skipped_stale_decision"), 1)
+        deliv_8202 = store.get_delivery_record(night_date="2026-12-18", location_id="fatehpur-sikar", chat_id="8202")
+        self.assertEqual(deliv_8202["attempt_status"], "FAILED")
+
+        # Also test mid-batch decision eligibility change (ELEVATED -> UNCERTAIN) blocking send!
+        _seed_live_decision(res, location_id="churu-churu", risk_band="ELEVATED", score=85.0, alert_eligible=True)
+        store.put_subscriber(
+            {"chat_id": "8203", "chat_type": "private", "location_id": "churu-churu", "enabled": True, "consent_given": True}
+        )
+        store.list_enabled_subscribers_for_location = lambda loc_id: (  # type: ignore[method-assign]
+            [{"chat_id": "8203", "location_id": "churu-churu", "enabled": True, "consent_given": True}]
+            if loc_id == "churu-churu" else []
+        )
+
+        def claim_and_flip_uncertain(**kwargs: object) -> tuple[bool, str]:
+            res_claim = orig_claim(**kwargs)  # type: ignore[arg-type]
+            _seed_live_decision(
+                res,
+                location_id="churu-churu",
+                decision_status="UNCERTAIN",
+                risk_band="UNCERTAIN",
+                score=None,
+                alert_eligible=False,
+            )
+            return res_claim
+
+        store.claim_delivery_attempt = claim_and_flip_uncertain  # type: ignore[method-assign]
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN_SSM_PARAM": "/pala/dev/telegram/bot_token"}):
+            res_flip = handle_alert(
+                {"night_date": "2026-12-18", "mode": "LIVE", "run_id": "reval-2", "location_ids": ["churu-churu"]},
+                store=store,
+                http_post=fake_post,
+                secret_loader=_secret_loader,
+                now_fn=lambda: datetime(2026, 12, 17, 10, 0, tzinfo=IST_TZ),
+                delivery_enabled=True,
+            )
+        self.assertEqual(sent_chats, [])
+        self.assertEqual(res_flip["outcome_counts"].get("skipped_alert_eligible_false"), 1)
+
+    def test_ambiguous_connection_failures_and_bounded_telegram_retry_delays(self) -> None:
+        import urllib.error
+        import socket
+
+        # 1) Ambiguous connection errors (ConnectionResetError, BrokenPipeError, OSError via URLError)
+        #    MUST resolve to UNKNOWN on attempt 1 with ZERO internal retries!
+        for exc in (
+            ConnectionResetError("connection reset by peer"),
+            BrokenPipeError("broken pipe after request bytes"),
+            urllib.error.URLError(ConnectionResetError("reset in urlopen")),
+            urllib.error.URLError(OSError("unexpected EOF during TLS read")),
+        ):
+            calls = {"n": 0}
+            sleeps: list[float] = []
+
+            def fail_post(_u: str, _p: dict, _t: float, _exc: Exception = exc) -> tuple[int, str]:
+                calls["n"] += 1
+                raise _exc
+
+            res = send_telegram_message(
+                bot_token="tok",
+                chat_id="8301",
+                text="hello",
+                http_post=fail_post,
+                sleep_fn=sleeps.append,
+            )
+            self.assertEqual(res.outcome, "UNKNOWN", msg=f"Expected UNKNOWN for {type(exc).__name__}")
+            self.assertEqual(res.attempts, 1)
+            self.assertEqual(calls["n"], 1)
+            self.assertEqual(sleeps, [])
+
+        # 2) Provable pre-send error (ConnectionRefusedError / socket.gaierror) MAY retry boundedly and resolve FAILED
+        pre_calls = {"n": 0}
+        pre_sleeps: list[float] = []
+
+        def refused_post(_u: str, _p: dict, _t: float) -> tuple[int, str]:
+            pre_calls["n"] += 1
+            raise urllib.error.URLError(socket.gaierror("DNS failed"))
+
+        res_pre = send_telegram_message(
+            bot_token="tok",
+            chat_id="8302",
+            text="hello",
+            http_post=refused_post,
+            max_retries=2,
+            sleep_fn=pre_sleeps.append,
+        )
+        self.assertEqual(res_pre.outcome, "FAILED")
+        self.assertEqual(pre_calls["n"], 3)
+        self.assertEqual(pre_sleeps, [1.0, 2.0])
+
+        # 3) 429 with retry_after=60 > max_retry_delay MUST NOT sleep short or retry early!
+        ra_calls = {"n": 0}
+        ra_sleeps: list[float] = []
+
+        def big_429(_u: str, _p: dict, _t: float) -> tuple[int, str]:
+            ra_calls["n"] += 1
+            return 429, json.dumps({"ok": False, "parameters": {"retry_after": 60}})
+
+        res_big_429 = send_telegram_message(
+            bot_token="tok",
+            chat_id="8303",
+            text="hello",
+            http_post=big_429,
+            max_retries=2,
+            max_retry_delay=10.0,
+            sleep_fn=ra_sleeps.append,
+        )
+        self.assertEqual(res_big_429.outcome, "FAILED")
+        self.assertEqual(res_big_429.http_status, 429)
+        self.assertEqual(ra_calls["n"], 1)
+        self.assertEqual(ra_sleeps, [])
+        self.assertIn("exceeds_bound:60s", res_big_429.error or "")
+
+        # 4) Multiple 429 within per-attempt bound still respect cumulative max_total_retry_delay
+        cum_calls = {"n": 0}
+        cum_sleeps: list[float] = []
+
+        def repeat_429(_u: str, _p: dict, _t: float) -> tuple[int, str]:
+            cum_calls["n"] += 1
+            return 429, json.dumps({"ok": False, "parameters": {"retry_after": 8}})
+
+        res_cum = send_telegram_message(
+            bot_token="tok",
+            chat_id="8304",
+            text="hello",
+            http_post=repeat_429,
+            max_retries=2,
+            max_retry_delay=10.0,
+            max_total_retry_delay=12.0,
+            sleep_fn=cum_sleeps.append,
+        )
+        self.assertEqual(res_cum.outcome, "FAILED")
+        self.assertEqual(cum_calls["n"], 2)  # Sleeps 8s once; second 8s would hit 16s > 12s so stops!
+        self.assertEqual(cum_sleeps, [8.0])
 
 
 if __name__ == "__main__":

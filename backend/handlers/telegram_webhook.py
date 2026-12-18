@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import hmac
 import json
 import os
 from typing import Any, Callable
 
-from backend.aws.dynamo import DynamoPersistenceStore, PersistenceStore
+from backend.aws.dynamo import DynamoPersistenceStore, PersistenceStore, utc_version_stamp
 from backend.aws.telegram_client import (
     HttpPostFn,
     SecretLoaderFn,
@@ -145,6 +145,14 @@ def _parse_command(text: str) -> tuple[str, str]:
     return cmd, arg
 
 
+def _resolve_message_event_dt(message: dict[str, Any], fallback_ist: datetime) -> datetime:
+    """Resolve message origination timestamp from Telegram Unix seconds when supplied."""
+    raw_ts = message.get("edit_date") if message.get("edit_date") is not None else message.get("date")
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and raw_ts > 0:
+        return datetime.fromtimestamp(float(raw_ts), tz=timezone.utc).astimezone(IST_TZ)
+    return fallback_ist
+
+
 def handle_webhook(
     event: dict[str, Any] | None,
     _context: Any = None,
@@ -192,25 +200,35 @@ def handle_webhook(
     if now_ist.tzinfo is None or now_ist.utcoffset() is None:
         now_ist = now_ist.replace(tzinfo=IST_TZ)
     now_iso = now_ist.isoformat()
+    lease_expires_iso = (now_ist + timedelta(seconds=30)).isoformat()
 
     active_store = store or _default_store_from_env()
-    if not active_store.claim_webhook_update(update_id, received_at=now_iso):
+    if not active_store.claim_webhook_update(
+        update_id,
+        received_at=now_iso,
+        lease_expires_at=lease_expires_iso,
+    ):
         return _json_response(200, {"status": "duplicate_ignored", "update_id": update_id})
 
     message = update.get("message") or update.get("edited_message")
     if not isinstance(message, dict):
+        active_store.complete_webhook_update(update_id, completed_at=now_iso)
         return _json_response(200, {"status": "ignored_non_message_update", "update_id": update_id})
 
     chat = message.get("chat") or {}
     chat_type = str(chat.get("type") or "")
     if chat_type != "private":
+        active_store.complete_webhook_update(update_id, completed_at=now_iso)
         return _json_response(200, {"status": "ignored_non_private_chat", "update_id": update_id})
 
     chat_id_raw = chat.get("id")
     if chat_id_raw is None:
+        active_store.complete_webhook_update(update_id, completed_at=now_iso)
         return _json_response(400, {"status": "error", "error": "Missing chat.id."})
     chat_id = str(chat_id_raw)
 
+    event_dt = _resolve_message_event_dt(message, now_ist)
+    event_stamp = utc_version_stamp(event_dt)
     text = str(message.get("text") or "")
     cmd, arg = _parse_command(text)
     locations = active_store.list_locations()
@@ -218,146 +236,183 @@ def handle_webhook(
     reply_text: str
     action = "help"
 
-    if cmd == "/start":
-        existing = active_store.get_subscriber(chat_id)
-        if existing is None:
-            active_store.put_subscriber(
-                {
-                    "chat_id": chat_id,
-                    "chat_type": "private",
-                    "enabled": False,
-                    "consent_given": False,
-                    "consent_at": None,
-                    "opted_out_at": None,
-                    "is_developer_test": False,
-                    "updated_at": now_iso,
-                }
-            )
-        reply_text = (
-            "Welcome to Pala (Rajasthan Mustard Frost-Risk Prototype).\n"
-            "This service sends provisional frost-risk notices based on public weather forecasts; "
-            "it is not a guaranteed frost prediction.\n"
-            "Alerts are opt-in only. To consent and subscribe, choose one location using:\n"
-            "/location <location-id>\n\n"
-            "Locations:\n"
-            + _format_locations_list(locations)
-            + "\n\nSend /stop anytime to unsubscribe."
-        )
-        action = "start_consent_prompt"
-
-    elif cmd == "/location":
-        if not arg:
+    try:
+        if cmd == "/start":
             existing = active_store.get_subscriber(chat_id)
-            current = (
-                f"Current location: {existing.get('location_id')} (enabled={existing.get('enabled')})\n\n"
-                if existing and existing.get("location_id")
-                else "No location selected yet.\n\n"
-            )
-            reply_text = (
-                current
-                + "Select one location to opt in with `/location <location-id>`:\n"
-                + _format_locations_list(locations)
-            )
-            action = "location_list"
-        else:
-            chosen = _resolve_location_arg(arg, locations)
-            if chosen is None:
-                reply_text = (
-                    f"Unknown location '{arg}'. Please choose one valid ID:\n"
-                    + _format_locations_list(locations)
-                )
-                action = "location_invalid"
-            else:
-                existing = active_store.get_subscriber(chat_id) or {}
+            if existing is None:
                 active_store.put_subscriber(
                     {
                         "chat_id": chat_id,
                         "chat_type": "private",
-                        "location_id": chosen.id,
-                        "location_label": chosen.label,
-                        "enabled": True,
-                        "consent_given": True,
-                        "consent_at": existing.get("consent_at") or now_iso,
+                        "enabled": False,
+                        "consent_given": False,
+                        "consent_at": None,
                         "opted_out_at": None,
-                        "disabled_reason": None,
-                        "is_developer_test": bool(existing.get("is_developer_test", False)),
+                        "is_developer_test": False,
+                        "last_event_at": event_stamp,
+                        "last_update_id": update_id,
                         "updated_at": now_iso,
-                    }
+                    },
+                    enforce_monotonic=True,
+                )
+            reply_text = (
+                "Welcome to Pala (Rajasthan Mustard Frost-Risk Prototype).\n"
+                "This service sends provisional frost-risk notices based on public weather forecasts; "
+                "it is not a guaranteed frost prediction.\n"
+                "Alerts are opt-in only. To consent and subscribe, choose one location using:\n"
+                "/location <location-id>\n\n"
+                "Locations:\n"
+                + _format_locations_list(locations)
+                + "\n\nSend /stop anytime to unsubscribe."
+            )
+            action = "start_consent_prompt"
+
+        elif cmd == "/location":
+            if not arg:
+                existing = active_store.get_subscriber(chat_id)
+                current = (
+                    f"Current location: {existing.get('location_id')} (enabled={existing.get('enabled')})\n\n"
+                    if existing and existing.get("location_id")
+                    else "No location selected yet.\n\n"
                 )
                 reply_text = (
-                    f"Subscribed and opted in for {chosen.label} ({chosen.id}).\n"
-                    "Note: coordinates are demonstration points, not farm-specific plots.\n"
-                    "Use /tonight for the latest persisted assessment or /stop to unsubscribe immediately."
+                    current
+                    + "Select one location to opt in with `/location <location-id>`:\n"
+                    + _format_locations_list(locations)
                 )
-                action = "location_subscribed"
-
-    elif cmd == "/stop":
-        active_store.disable_subscriber(chat_id, disabled_at=now_iso, reason="user_stop")
-        reply_text = (
-            "You have been unsubscribed immediately and will receive no further alerts.\n"
-            "Send /location <location-id> if you ever want to opt in again."
-        )
-        action = "unsubscribed"
-
-    elif cmd == "/tonight":
-        sub = active_store.get_subscriber(chat_id)
-        if not sub or not sub.get("location_id"):
-            reply_text = (
-                "No location is selected yet. Choose one with `/location <location-id>`:\n"
-                + _format_locations_list(locations)
-            )
-            action = "tonight_no_location"
-        else:
-            loc = _resolve_location_arg(str(sub["location_id"]), locations)
-            if loc is None:
-                reply_text = "Your saved location is invalid; please re-select with /location <id>."
-                action = "tonight_invalid_location"
+                action = "location_list"
             else:
-                target_night = resolve_night_date(reference_dt=now_ist).isoformat()
-                raw_dec = active_store.get_decision(
-                    night_date=target_night,
-                    location_id=loc.id,
-                    data_mode="LIVE",
-                )
-                checked = (
-                    _apply_live_read_freshness(raw_dec, now_ist=now_ist, data_mode="LIVE")
-                    if raw_dec is not None
-                    else None
-                )
-                reply_text = _format_tonight_message(
-                    location=loc,
-                    night_date_str=target_night,
-                    decision=checked,
-                )
-                action = "tonight"
+                chosen = _resolve_location_arg(arg, locations)
+                if chosen is None:
+                    reply_text = (
+                        f"Unknown location '{arg}'. Please choose one valid ID:\n"
+                        + _format_locations_list(locations)
+                    )
+                    action = "location_invalid"
+                else:
+                    existing = active_store.get_subscriber(chat_id) or {}
+                    wrote_sub = active_store.put_subscriber(
+                        {
+                            "chat_id": chat_id,
+                            "chat_type": "private",
+                            "location_id": chosen.id,
+                            "location_label": chosen.label,
+                            "enabled": True,
+                            "consent_given": True,
+                            "consent_at": existing.get("consent_at") or now_iso,
+                            "opted_out_at": None,
+                            "disabled_reason": None,
+                            "is_developer_test": bool(existing.get("is_developer_test", False)),
+                            "last_event_at": event_stamp,
+                            "last_update_id": update_id,
+                            "updated_at": now_iso,
+                        },
+                        enforce_monotonic=True,
+                    )
+                    if wrote_sub:
+                        reply_text = (
+                            f"Subscribed and opted in for {chosen.label} ({chosen.id}).\n"
+                            "Note: coordinates are demonstration points, not farm-specific plots.\n"
+                            "Use /tonight for the latest persisted assessment or /stop to unsubscribe immediately."
+                        )
+                        action = "location_subscribed"
+                    else:
+                        reply_text = (
+                            "A newer subscription update is already active; "
+                            "this delayed /location request was ignored."
+                        )
+                        action = "stale_subscription_ignored"
 
-    elif cmd == "/testalert":
-        dev_ids = (
-            developer_test_chat_ids
-            if developer_test_chat_ids is not None
-            else _parse_developer_test_ids(os.environ.get("DEVELOPER_TEST_CHAT_IDS"))
-        )
-        sub = active_store.get_subscriber(chat_id)
-        is_allowed_dev = chat_id in dev_ids or bool(sub and sub.get("is_developer_test") is True)
-        is_consenting = bool(sub and sub.get("enabled") is True and sub.get("consent_given") is True)
-        if not is_allowed_dev or not is_consenting:
-            reply_text = (
-                "Developer-only test command unavailable. "
-                "Requires an explicitly consenting developer test recipient."
+        elif cmd == "/stop":
+            wrote_stop = active_store.disable_subscriber(
+                chat_id,
+                disabled_at=now_iso,
+                reason="user_stop",
+                event_at=event_stamp,
+                update_id=update_id,
+                enforce_monotonic=True,
             )
-            action = "developer_test_denied"
+            if wrote_stop:
+                reply_text = (
+                    "You have been unsubscribed immediately and will receive no further alerts.\n"
+                    "Send /location <location-id> if you ever want to opt in again."
+                )
+                action = "unsubscribed"
+            else:
+                reply_text = (
+                    "A newer subscription update is already active; "
+                    "this delayed /stop request was ignored."
+                )
+                action = "stale_subscription_ignored"
+
+        elif cmd == "/tonight":
+            sub = active_store.get_subscriber(chat_id)
+            if not sub or not sub.get("location_id"):
+                reply_text = (
+                    "No location is selected yet. Choose one with `/location <location-id>`:\n"
+                    + _format_locations_list(locations)
+                )
+                action = "tonight_no_location"
+            else:
+                loc = _resolve_location_arg(str(sub["location_id"]), locations)
+                if loc is None:
+                    reply_text = "Your saved location is invalid; please re-select with /location <id>."
+                    action = "tonight_invalid_location"
+                else:
+                    target_night = resolve_night_date(reference_dt=now_ist).isoformat()
+                    raw_dec = active_store.get_decision(
+                        night_date=target_night,
+                        location_id=loc.id,
+                        data_mode="LIVE",
+                    )
+                    checked = (
+                        _apply_live_read_freshness(raw_dec, now_ist=now_ist, data_mode="LIVE")
+                        if raw_dec is not None
+                        else None
+                    )
+                    reply_text = _format_tonight_message(
+                        location=loc,
+                        night_date_str=target_night,
+                        decision=checked,
+                    )
+                    action = "tonight"
+
+        elif cmd == "/testalert":
+            dev_ids = (
+                developer_test_chat_ids
+                if developer_test_chat_ids is not None
+                else _parse_developer_test_ids(os.environ.get("DEVELOPER_TEST_CHAT_IDS"))
+            )
+            sub = active_store.get_subscriber(chat_id)
+            is_allowed_dev = chat_id in dev_ids or bool(sub and sub.get("is_developer_test") is True)
+            is_consenting = bool(sub and sub.get("enabled") is True and sub.get("consent_given") is True)
+            if not is_allowed_dev or not is_consenting:
+                reply_text = (
+                    "Developer-only test command unavailable. "
+                    "Requires an explicitly consenting developer test recipient."
+                )
+                action = "developer_test_denied"
+            else:
+                loc_label = sub.get("location_label") or sub.get("location_id") or "unselected"
+                reply_text = (
+                    f"[TEST - NOT A LIVE FROST ALERT]\n"
+                    f"Developer pipeline test message for {loc_label} at {now_iso}.\n"
+                    "This test message is separate from production LIVE alert eligibility."
+                )
+                action = "developer_test_sent"
+
         else:
-            loc_label = sub.get("location_label") or sub.get("location_id") or "unselected"
-            reply_text = (
-                f"[TEST - NOT A LIVE FROST ALERT]\n"
-                f"Developer pipeline test message for {loc_label} at {now_iso}.\n"
-                "This test message is separate from production LIVE alert eligibility."
-            )
-            action = "developer_test_sent"
+            reply_text = _format_help_message(locations)
+            action = "help"
+    except Exception:
+        # Release the update_id lease when persistence fails so Telegram retries can recover /stop or /location.
+        active_store.release_webhook_update(update_id, released_at=now_iso)
+        return _json_response(
+            500,
+            {"status": "error", "error": "Temporary persistence error; retryable."},
+        )
 
-    else:
-        reply_text = _format_help_message(locations)
-        action = "help"
+    active_store.complete_webhook_update(update_id, completed_at=now_iso)
 
     try:
         bot_token = resolve_secret_from_env_or_ssm(
