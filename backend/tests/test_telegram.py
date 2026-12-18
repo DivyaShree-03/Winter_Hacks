@@ -9,10 +9,13 @@ import unittest
 from unittest.mock import patch
 
 from backend.aws.dynamo import DynamoPersistenceStore, from_dynamodb_value, to_dynamodb_value
+from backend.aws.telegram_client import sanitize_telegram_error
 from backend.common.settings import IST_TZ, REPO_ROOT, REQUESTED_MODELS
 from backend.handlers.alert_handler import handle_alert
+from backend.handlers.fetch_handler import handle_fetch
 from backend.handlers.score_handler import handle_score
 from backend.handlers.telegram_webhook import handle_webhook
+from backend.tools.deploy_guard import validate_deploy_plan
 
 
 class _Gate5Table:
@@ -44,6 +47,17 @@ class _Gate5Table:
         if ConditionExpression and "attribute_not_exists" in ConditionExpression and "OR" not in ConditionExpression:
             if existing is not None:
                 raise _CondFail()
+        elif ConditionExpression == "run_id = :run_id":
+            if existing is None or existing.get("run_id") != vals.get(":run_id"):
+                raise _CondFail()
+        elif ConditionExpression and "run_id <> :run_id" in ConditionExpression:
+            if existing is not None:
+                if existing.get("run_id") == vals.get(":run_id"):
+                    raise _CondFail()
+                existing_dv = existing.get("decision_version")
+                new_dv = vals.get(":dv")
+                if existing_dv is not None and not (existing_dv < new_dv):
+                    raise _CondFail()
         elif ConditionExpression and "attempt_status = :sending AND lease_expires_at = :old_lease" in ConditionExpression:
             if (
                 existing is None
@@ -532,6 +546,404 @@ class TestGate5ATelegram(unittest.TestCase):
         )
         self.assertTrue(s_on["alert_invoked"])
         self.assertEqual(len(alert_calls), 1)
+
+    def test_score_to_alert_same_run_recovery_fetch_recovery_and_duplicate_claim_protection(self) -> None:
+        store, res = _make_gate5_store()
+        now_dt = datetime(2026, 12, 17, 9, 0, tzinfo=IST_TZ)
+        store.put_subscriber(
+            {"chat_id": "6101", "chat_type": "private", "location_id": "fatehpur-sikar", "enabled": True, "consent_given": True}
+        )
+        store.put_subscriber(
+            {"chat_id": "6102", "chat_type": "private", "location_id": "fatehpur-sikar", "enabled": True, "consent_given": True}
+        )
+
+        # Build cold 4-model Open-Meteo fixture so fetch -> score -> alert runs end-to-end.
+        cold_fixture = json.loads((REPO_ROOT / "backend" / "tests" / "fixtures" / "synthetic_openmeteo_multi.json").read_text(encoding="utf-8"))
+        for model_id in REQUESTED_MODELS:
+            for var, val in (
+                ("temperature_2m", [-1.5] * len(cold_fixture["hourly"]["time"])),
+                ("dew_point_2m", [-4.5] * len(cold_fixture["hourly"]["time"])),
+                ("relative_humidity_2m", [85.0] * len(cold_fixture["hourly"]["time"])),
+                ("cloud_cover", [0.0] * len(cold_fixture["hourly"]["time"])),
+                ("wind_speed_10m", [4.0] * len(cold_fixture["hourly"]["time"])),
+            ):
+                cold_fixture["hourly"][f"{var}_{model_id}"] = val
+                cold_fixture["hourly_units"][f"{var}_{model_id}"] = (
+                    "°C" if "temp" in var or "dew" in var else ("%" if "humidity" in var or "cloud" in var else "km/h")
+                )
+        cold_json = json.dumps(cold_fixture)
+
+        http_calls = {"count": 0}
+
+        def cold_http(_u: str, _t: float) -> tuple[int, str]:
+            http_calls["count"] += 1
+            return 200, cold_json
+
+        # Simulate partial failure where ScoreForecast persisted decisions for fatehpur-sikar
+        # and crashed while invoking TelegramAlert on attempt 1.
+        alert_attempts = {"count": 0}
+        sent_to_chats: list[str] = []
+
+        def telegram_post(_url: str, payload: dict, _timeout: float) -> tuple[int, str]:
+            cid = str(payload["chat_id"])
+            sent_to_chats.append(cid)
+            if cid == "6102":
+                raise TimeoutError("ambiguous timeout after POST")
+            return 200, json.dumps({"ok": True, "result": {"message_id": len(sent_to_chats)}})
+
+        def fail_first_score_invoke(score_ev: dict) -> None:
+            def fail_alert(alert_ev: dict) -> None:
+                alert_attempts["count"] += 1
+                if alert_attempts["count"] == 1:
+                    raise RuntimeError("transient alert invoke failure")
+                handle_alert(
+                    alert_ev,
+                    store=store,
+                    http_post=telegram_post,
+                    secret_loader=_secret_loader,
+                    now_fn=lambda: now_dt + timedelta(minutes=2),
+                    delivery_enabled=True,
+                )
+
+            with self.assertRaises(RuntimeError):
+                handle_score(
+                    score_ev,
+                    store=store,
+                    invoke_alert=fail_alert,
+                    delivery_enabled=True,
+                    now_fn=lambda: now_dt + timedelta(minutes=1),
+                )
+
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN_SSM_PARAM": "/pala/dev/telegram/bot_token"}):
+            # 1) Fetch succeeds for fatehpur-sikar; async score persists decision then fails invoking alert.
+            f1 = handle_fetch(
+                {"mode": "LIVE", "night_date": "2026-12-18", "location_ids": ["fatehpur-sikar"]},
+                store=store,
+                http_get=cold_http,
+                invoke_score=fail_first_score_invoke,
+                delivery_enabled=True,
+                now_fn=lambda: now_dt,
+            )
+            self.assertTrue(f1["score_invoked"])
+            self.assertEqual(alert_attempts["count"], 1)
+            self.assertEqual(http_calls["count"], 1)
+            dec_rec = store.get_decision_record(night_date="2026-12-18", location_id="fatehpur-sikar", data_mode="LIVE")
+            self.assertIsNotNone(dec_rec)
+            self.assertIsNone(dec_rec.get("alert_dispatched_run_id"))
+
+            # 2) Fetch retry recovers incomplete score-to-alert dispatch with ZERO duplicate HTTP forecast calls,
+            #    and score retry succeeds even though duplicate decision write is rejected (wrote == False)!
+            recovered_scores: list[dict] = []
+
+            def recover_score(score_ev: dict) -> None:
+                s_res = handle_score(
+                    score_ev,
+                    store=store,
+                    invoke_alert=lambda a_ev: handle_alert(
+                        a_ev,
+                        store=store,
+                        http_post=telegram_post,
+                        secret_loader=_secret_loader,
+                        now_fn=lambda: now_dt + timedelta(minutes=3),
+                        delivery_enabled=True,
+                    ),
+                    delivery_enabled=True,
+                    now_fn=lambda: now_dt + timedelta(minutes=3),
+                )
+                recovered_scores.append(s_res)
+
+            r_retry = handle_fetch(
+                {"mode": "LIVE", "night_date": "2026-12-18", "location_ids": ["fatehpur-sikar"]},
+                store=store,
+                http_get=cold_http,
+                invoke_score=recover_score,
+                delivery_enabled=True,
+                now_fn=lambda: now_dt + timedelta(minutes=2),
+            )
+            self.assertEqual(http_calls["count"], 1)
+            self.assertTrue(r_retry["score_invoked"])
+            self.assertEqual(recovered_scores[0]["skipped_count"], 1)  # Duplicate put_decision rejected
+            self.assertTrue(recovered_scores[0]["alert_invoked"])     # Alert STILL recovered for same run_id!
+            self.assertEqual(sent_to_chats, ["6101", "6102"])         # 6101 SENT, 6102 UNKNOWN
+            self.assertEqual(
+                store.get_delivery_record(night_date="2026-12-18", location_id="fatehpur-sikar", chat_id="6102")["attempt_status"],
+                "UNKNOWN",
+            )
+
+            # 3) Subsequent fetch retry sees alert_dispatched_run_id set -> no re-score;
+            #    even if alert is forcibly re-invoked for same run_id, SENT (6101) & UNKNOWN (6102) are NOT resent!
+            r_done = handle_fetch(
+                {"mode": "LIVE", "night_date": "2026-12-18", "location_ids": ["fatehpur-sikar"]},
+                store=store,
+                http_get=cold_http,
+                invoke_score=lambda _ev: self.fail("Should not re-score once alert_dispatched_run_id is recorded"),
+                delivery_enabled=True,
+                now_fn=lambda: now_dt + timedelta(minutes=4),
+            )
+            self.assertFalse(r_done["score_invoked"])
+
+            force_res = handle_score(
+                {
+                    "night_date": "2026-12-18",
+                    "mode": "LIVE",
+                    "run_id": r_done["run_id"],
+                    "location_ids": ["fatehpur-sikar"],
+                    "force_alert": True,
+                },
+                store=store,
+                invoke_alert=lambda a_ev: handle_alert(
+                    a_ev,
+                    store=store,
+                    http_post=telegram_post,
+                    secret_loader=_secret_loader,
+                    now_fn=lambda: now_dt + timedelta(minutes=5),
+                    delivery_enabled=True,
+                ),
+                delivery_enabled=True,
+                now_fn=lambda: now_dt + timedelta(minutes=5),
+            )
+            self.assertTrue(force_res["alert_invoked"])
+            self.assertEqual(sent_to_chats, ["6101", "6102"])  # Zero duplicate sends or UNKNOWN retries!
+
+    def test_superseded_obsolete_run_never_dispatches_alerts(self) -> None:
+        store, _ = _make_gate5_store()
+        t_old = datetime(2026, 12, 17, 9, 0, tzinfo=IST_TZ)
+        t_new = datetime(2026, 12, 17, 14, 0, tzinfo=IST_TZ)
+
+        def _elevated_fc(fetched_at_dt: datetime) -> dict:
+            return {
+                "location_id": "fatehpur-sikar",
+                "location_label": "Fatehpur",
+                "night_date": "2026-12-18",
+                "data_mode": "LIVE",
+                "data_status": "ok",
+                "fetched_at": fetched_at_dt.isoformat(),
+                "requested_models": list(REQUESTED_MODELS),
+                "available_models": list(REQUESTED_MODELS),
+                "models": {
+                    mid: {
+                        "model_id": mid,
+                        "status": "available",
+                        "min_temp_c": -1.5,
+                        "min_temp_at": "2026-12-18T05:00:00+05:30",
+                        "dew_point_at_min_temp_c": -4.5,
+                        "mean_cloud_cover_pct": 0.0,
+                        "wind_speed_at_min_temp_kmh": 4.0,
+                    }
+                    for mid in REQUESTED_MODELS
+                },
+            }
+
+        store.put_forecast(mode="LIVE", run_id="run-old", summary=_elevated_fc(t_old))
+        store.put_forecast(mode="LIVE", run_id="run-new", summary=_elevated_fc(t_new))
+
+        # Newer run persists authoritative decision first.
+        handle_score(
+            {
+                "night_date": "2026-12-18",
+                "mode": "LIVE",
+                "run_id": "run-new",
+                "logical_run_at": t_new.isoformat(),
+                "location_ids": ["fatehpur-sikar"],
+            },
+            store=store,
+            invoke_alert=lambda _ev: None,
+            delivery_enabled=False,
+            now_fn=lambda: t_new,
+        )
+
+        # Delayed retry of superseded older run must reject write AND must NOT dispatch alert!
+        stale_alerts: list[dict] = []
+        old_res = handle_score(
+            {
+                "night_date": "2026-12-18",
+                "mode": "LIVE",
+                "run_id": "run-old",
+                "logical_run_at": t_old.isoformat(),
+                "location_ids": ["fatehpur-sikar"],
+            },
+            store=store,
+            invoke_alert=stale_alerts.append,
+            delivery_enabled=True,
+            now_fn=lambda: t_new + timedelta(minutes=1),
+        )
+        self.assertEqual(old_res["updated_count"], 0)
+        self.assertEqual(old_res["alert_eligible_locations"], [])
+        self.assertFalse(old_res["alert_invoked"])
+        self.assertEqual(len(stale_alerts), 0)
+
+        # Even if alert handler was already queued with expected_decision_run_id='run-old', it refuses send.
+        store.put_subscriber(
+            {"chat_id": "7001", "chat_type": "private", "location_id": "fatehpur-sikar", "enabled": True, "consent_given": True}
+        )
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN_SSM_PARAM": "/pala/dev/telegram/bot_token"}):
+            blocked_alert = handle_alert(
+                {
+                    "night_date": "2026-12-18",
+                    "mode": "LIVE",
+                    "run_id": "run-old",
+                    "expected_decision_run_id": "run-old",
+                    "location_ids": ["fatehpur-sikar"],
+                },
+                store=store,
+                http_post=lambda _u, _p, _t: self.fail("Superseded run alert must not send Telegram messages"),
+                secret_loader=_secret_loader,
+                now_fn=lambda: t_new + timedelta(minutes=2),
+                delivery_enabled=True,
+            )
+            self.assertEqual(blocked_alert["sent_count"], 0)
+            self.assertEqual(blocked_alert["skipped_locations"]["fatehpur-sikar"], "superseded_run_id")
+
+    def test_privacy_no_chat_ids_tokens_or_secrets_in_payloads_errors_or_records(self) -> None:
+        store, res = _make_gate5_store()
+        _seed_live_decision(res, location_id="fatehpur-sikar", risk_band="ELEVATED", score=85.0, alert_eligible=True)
+        secret_chat_1 = "918273645"
+        secret_chat_2 = "546372819"
+        secret_bot_token = "123456:ABC-SECRET-BOT-TOKEN"
+        secret_hook_token = "super-secret-webhook-value"
+
+        store.put_subscriber(
+            {"chat_id": secret_chat_1, "chat_type": "private", "location_id": "fatehpur-sikar", "enabled": True, "consent_given": True}
+        )
+        store.put_subscriber(
+            {"chat_id": secret_chat_2, "chat_type": "private", "location_id": "fatehpur-sikar", "enabled": True, "consent_given": True}
+        )
+
+        # Simulate one recipient succeeding and one raising an exception containing sensitive strings.
+        def leaky_post(_url: str, payload: dict, _timeout: float) -> tuple[int, str]:
+            cid = str(payload["chat_id"])
+            if cid == secret_chat_2:
+                raise ValueError(f"boom for chat {secret_chat_2} token {secret_bot_token}")
+            return 200, json.dumps({"ok": True, "result": {"message_id": 55}})
+
+        def custom_secrets(name: str) -> str:
+            if name.endswith("bot_token"):
+                return secret_bot_token
+            if name.endswith("webhook_secret"):
+                return secret_hook_token
+            raise RuntimeError(f"fail with secret {secret_hook_token}")
+
+        now_dt = datetime(2026, 12, 17, 9, 10, tzinfo=IST_TZ)
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN_SSM_PARAM": "/pala/dev/telegram/bot_token"}):
+            # Force finalize_delivery_attempt failure for chat_2 to exercise per-recipient exception handler
+            orig_finalize = store.finalize_delivery_attempt
+
+            def flaky_finalize(**kwargs: object) -> None:
+                if str(kwargs.get("chat_id")) == secret_chat_2:
+                    raise RuntimeError(f"ddb error chat_id={secret_chat_2} token={secret_bot_token}")
+                return orig_finalize(**kwargs)  # type: ignore[arg-type]
+
+            store.finalize_delivery_attempt = flaky_finalize  # type: ignore[method-assign]
+            alert_res = handle_alert(
+                {"night_date": "2026-12-18", "mode": "LIVE", "run_id": "priv-1", "location_ids": ["fatehpur-sikar"]},
+                store=store,
+                http_post=leaky_post,
+                secret_loader=custom_secrets,
+                now_fn=lambda: now_dt,
+                delivery_enabled=True,
+            )
+
+        serialized = json.dumps(alert_res)
+        self.assertNotIn(secret_chat_1, serialized)
+        self.assertNotIn(secret_chat_2, serialized)
+        self.assertNotIn(secret_bot_token, serialized)
+        self.assertNotIn("recipient_outcomes", alert_res)
+        self.assertEqual(alert_res["sent_count"], 1)
+        self.assertEqual(alert_res["unknown_count"], 0)
+        self.assertEqual(alert_res["failed_count"], 1)
+        self.assertEqual(alert_res["error_count"], 1)
+        self.assertEqual(alert_res["location_outcomes"]["fatehpur-sikar"]["sent"], 1)
+        self.assertEqual(alert_res["location_outcomes"]["fatehpur-sikar"]["error"], 1)
+
+        # sanitize_telegram_error must strip bot URL tokens, raw tokens, and chat IDs
+        sanitized = sanitize_telegram_error(
+            f"POST https://api.telegram.org/bot{secret_bot_token}/sendMessage failed for {secret_chat_2}",
+            secrets=(secret_bot_token,),
+            chat_ids=(secret_chat_2,),
+        )
+        self.assertNotIn(secret_bot_token, sanitized or "")
+        self.assertNotIn(secret_chat_2, sanitized or "")
+        self.assertIn("/bot[REDACTED]/", sanitized or "")
+
+        # Secret loader failure in webhook / alert must never leak secret values
+        with patch.dict(os.environ, {"TELEGRAM_WEBHOOK_SECRET_SSM_PARAM": "/pala/dev/telegram/missing"}):
+            wh_err = handle_webhook(
+                _webhook_event({"update_id": 999}),
+                store=store,
+                secret_loader=custom_secrets,
+            )
+            self.assertEqual(wh_err["statusCode"], 500)
+            self.assertNotIn(secret_hook_token, wh_err["body"])
+
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN_SSM_PARAM": "/pala/dev/telegram/missing"}):
+            with self.assertRaises(RuntimeError) as ctx:
+                handle_alert(
+                    {"night_date": "2026-12-18", "mode": "LIVE", "run_id": "priv-2"},
+                    store=store,
+                    secret_loader=custom_secrets,
+                    delivery_enabled=True,
+                )
+            self.assertNotIn(secret_hook_token, str(ctx.exception))
+            self.assertNotIn(secret_bot_token, str(ctx.exception))
+
+    def test_deploy_guard_preserves_enabled_scheduler_and_safe_defaults(self) -> None:
+        tpl = (REPO_ROOT / "template.yaml").read_text(encoding="utf-8")
+        self.assertIn("Default: DISABLED", tpl)
+        self.assertIn('Default: "false"', tpl)
+        self.assertIn("TELEGRAM_DELIVERY_ENABLED: !Ref TelegramDeliveryEnabled", tpl)
+
+        staged = REPO_ROOT / ".aws-sam" / "build" / "template.yaml"
+        # Existing pala-dev stack has SchedulerState=ENABLED -> guard preserves ENABLED & enforces false delivery
+        plan = validate_deploy_plan(
+            stack_name="pala-dev",
+            template_path=staged,
+            require_built_template=False,
+            describe_stack_params=lambda _s, _r, _p: {"SchedulerState": "ENABLED", "TelegramDeliveryEnabled": "false"},
+        )
+        self.assertEqual(plan.existing_scheduler_state, "ENABLED")
+        self.assertEqual(plan.resolved_scheduler_state, "ENABLED")
+        self.assertEqual(plan.resolved_delivery_enabled, "false")
+        self.assertIn("SchedulerState=ENABLED", plan.parameter_overrides)
+        self.assertIn("TelegramDeliveryEnabled=false", plan.parameter_overrides)
+
+        # Disabling live scheduler accidentally raises ValueError
+        with self.assertRaises(ValueError):
+            validate_deploy_plan(
+                stack_name="pala-dev",
+                template_path=staged,
+                requested_scheduler_state="DISABLED",
+                require_built_template=False,
+                describe_stack_params=lambda _s, _r, _p: {"SchedulerState": "ENABLED"},
+            )
+
+        # Enabling delivery in initial Gate 5B deploy raises ValueError unless explicitly allowed
+        with self.assertRaises(ValueError):
+            validate_deploy_plan(
+                stack_name="pala-dev",
+                template_path=staged,
+                requested_delivery_enabled="true",
+                require_built_template=False,
+                describe_stack_params=lambda _s, _r, _p: {"SchedulerState": "ENABLED"},
+            )
+
+        # Deploying raw unbuilt template.yaml is blocked
+        with self.assertRaises(ValueError):
+            validate_deploy_plan(
+                stack_name="pala-dev",
+                template_path=REPO_ROOT / "template.yaml",
+                require_built_template=False,
+                describe_stack_params=lambda _s, _r, _p: {"SchedulerState": "ENABLED"},
+            )
+
+        # Brand new stack keeps safe DISABLED default
+        new_plan = validate_deploy_plan(
+            stack_name="pala-fresh",
+            template_path=staged,
+            require_built_template=False,
+            describe_stack_params=lambda _s, _r, _p: {},
+        )
+        self.assertEqual(new_plan.resolved_scheduler_state, "DISABLED")
+        self.assertEqual(new_plan.resolved_delivery_enabled, "false")
 
 
 if __name__ == "__main__":

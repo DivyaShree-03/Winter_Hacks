@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import os
+import re
 import socket
 import time
 from typing import Any, Callable
@@ -59,12 +60,37 @@ def default_http_post(url: str, payload: dict[str, Any], timeout: float) -> tupl
         return int(exc.code), err_body
 
 
+_BOT_TOKEN_URL_RE = re.compile(r"/bot[^/\s]+/")
+
+
+def sanitize_telegram_error(
+    message: str | None,
+    *,
+    secrets: tuple[str, ...] = (),
+    chat_ids: tuple[str, ...] = (),
+) -> str | None:
+    """Redact bot tokens, secrets, and raw chat IDs from error strings."""
+    if message is None:
+        return None
+    cleaned = _BOT_TOKEN_URL_RE.sub("/bot[REDACTED]/", str(message))
+    for secret in secrets:
+        if secret:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    for cid in chat_ids:
+        if cid:
+            cleaned = cleaned.replace(str(cid), "[REDACTED_CHAT]")
+    return cleaned
+
+
 def load_ssm_secret(param_name: str) -> str:
-    """Fetch a SecureString secret from AWS SSM Parameter Store at runtime."""
+    """Fetch a SecureString secret from AWS SSM Parameter Store at runtime without exposing values."""
     import boto3  # Imported lazily so offline tests require no boto3.
 
     client = boto3.client("ssm")
-    resp = client.get_parameter(Name=param_name, WithDecryption=True)
+    try:
+        resp = client.get_parameter(Name=param_name, WithDecryption=True)
+    except Exception as exc:
+        raise RuntimeError(f"Failed to load SSM parameter '{param_name}': {type(exc).__name__}") from None
     value = (resp.get("Parameter") or {}).get("Value")
     if not isinstance(value, str) or not value:
         raise RuntimeError(f"Empty or missing SSM parameter '{param_name}'.")
@@ -171,10 +197,15 @@ def send_telegram_message(
                     http_status=200,
                     attempts=attempt,
                 )
+            desc = parsed.get("description") if isinstance(parsed, dict) else "unknown"
             return TelegramSendResult(
                 outcome="FAILED",
                 http_status=200,
-                error=f"telegram_api_rejected:{parsed.get('description') if isinstance(parsed, dict) else 'unknown'}",
+                error=sanitize_telegram_error(
+                    f"telegram_api_rejected:{desc}",
+                    secrets=(bot_token,),
+                    chat_ids=(str(chat_id),),
+                ),
                 attempts=attempt,
             )
 

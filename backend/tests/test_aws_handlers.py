@@ -86,6 +86,10 @@ class _InMemoryTable:
         ):
             if existing is not None:
                 raise _FakeConditionalCheckFailed()
+        elif ConditionExpression == "run_id = :run_id":
+            vals = ExpressionAttributeValues or {}
+            if existing is None or existing.get("run_id") != vals.get(":run_id"):
+                raise _FakeConditionalCheckFailed()
         elif ConditionExpression and "run_id <> :run_id" in ConditionExpression:
             if existing is not None:
                 vals = ExpressionAttributeValues or {}

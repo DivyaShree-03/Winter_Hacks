@@ -164,8 +164,8 @@ def handle_webhook(
             ssm_param_env_name="TELEGRAM_WEBHOOK_SECRET_SSM_PARAM",
             secret_loader=secret_loader,
         )
-    except RuntimeError:
-        return _json_response(500, {"status": "error", "error": "Webhook secret not configured."})
+    except Exception:
+        return _json_response(500, {"status": "error", "error": "Webhook secret unavailable."})
 
     provided_secret = _extract_header(payload, "x-telegram-bot-api-secret-token")
     if not provided_secret or not hmac.compare_digest(provided_secret, expected_secret):
@@ -365,10 +365,10 @@ def handle_webhook(
             ssm_param_env_name="TELEGRAM_BOT_TOKEN_SSM_PARAM",
             secret_loader=secret_loader,
         )
-    except RuntimeError:
+    except Exception:
         return _json_response(
             500,
-            {"status": "error", "error": "Telegram bot token not configured.", "action": action},
+            {"status": "error", "error": "Telegram bot token unavailable.", "action": action},
         )
 
     send_res = send_telegram_message(

@@ -61,3 +61,14 @@
 - Implemented `backend/handlers/alert_handler.py` and gated `ScoreForecastFunction` chaining (`TELEGRAM_DELIVERY_ENABLED` defaulting to `"false"`), enforcing `LIVE`-only, `alert_eligible=true`, `OK`/`ELEVATED`, non-stale, and pre-night-start checks.
 - Prepared `template.yaml` with `SubscribersTable`, `DeliveriesTable`, `TelegramAlertFunction`, `TelegramWebhookFunction` (`POST /telegram/webhook`), scoped IAM/SSM permissions, and `TelegramDeliveryEnabled=false` default. Not deployed in Gate 5A.
 - Added offline Gate 5A tests (`backend/tests/test_telegram.py`).
+
+## 2026-12-18 — Gate 5A pre-push reliability, privacy, and deployment guard hardening
+- Fixed score-to-alert retry recovery across `backend/aws/dynamo.py`, `backend/handlers/score_handler.py`, `backend/handlers/fetch_handler.py`, `backend/handlers/alert_handler.py`, and `template.yaml`:
+  - `score_handler` now re-reads the authoritative persisted decision with `ConsistentRead=True` before dispatching alerts so duplicate same-run retries (`wrote=False`) still recover alert dispatch while superseded runs (`run_id != current`) never dispatch alerts.
+  - Added conditional `mark_alert_dispatched` (`run_id = :run_id`) on `DecisionsTable`, checked by `fetch_handler` (via `TELEGRAM_DELIVERY_ENABLED`) when automatic delivery is enabled so failed score-to-alert calls recover on fetch retries with zero duplicate forecast HTTP calls.
+  - `alert_handler` verifies `expected_decision_run_id` when supplied by `score_handler`, preserves per-recipient conditional claims, and never auto-retries `UNKNOWN` sends.
+- Fixed Telegram privacy & error redaction in `backend/handlers/alert_handler.py`, `backend/handlers/telegram_webhook.py`, and `backend/aws/telegram_client.py`:
+  - Removed raw `chat_id` and per-recipient arrays from `handle_alert` return payloads, reporting aggregate counts (`outcome_counts`, `location_outcomes`) and exception class names only.
+  - Added `sanitize_telegram_error` and SSM loader error wrapping so bot tokens, webhook secrets, and raw chat IDs cannot appear in returned errors, exception messages, or persisted delivery error strings.
+- Added documented Gate 5B deployment guard (`backend/tools/deploy_guard.py`, `BUILD.md`) that keeps `template.yaml` `SchedulerState=DISABLED` default for new stacks, requires preserving `SchedulerState=ENABLED` on existing `pala-dev` updates, enforces `TelegramDeliveryEnabled=false` for initial Gate 5B deploy, and requires `.aws-sam/build/template.yaml`.
+- Added individual regression tests in `backend/tests/test_telegram.py`; all 59 tests, `sam validate`, `sam validate --lint`, and staged `build_sam` pass locally without deployment.

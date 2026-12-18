@@ -33,3 +33,6 @@ Problem and target user (20s); live decision and reasons (45s); opt-in alert (30
 
 ## Cut order
 Extra pages, long forecast strip, feedback, additional crop types, extra locations if truly needed, visual polish. Do not cut freshness/error handling, an actual AWS run, core message path, or evidence integrity.
+
+## Gate 5B deployment guard
+`template.yaml` retains `SchedulerState=DISABLED` and `TelegramDeliveryEnabled="false"` as safe defaults for new stacks. Before updating the running `pala-dev` stack (whose `SchedulerState` is `ENABLED`), run `py -3.12 -m backend.tools.build_sam` followed by `py -3.12 -m backend.tools.deploy_guard --stack-name pala-dev --region ap-southeast-2 --profile pala` to verify that `SchedulerState=ENABLED` is explicitly preserved, `TelegramDeliveryEnabled=false` remains enforced for initial Gate 5B deployment, and only `.aws-sam/build/template.yaml` is used with `--no-execute-changeset` change-set review.

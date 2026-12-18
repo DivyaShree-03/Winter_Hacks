@@ -177,8 +177,27 @@ def handle_score(
             updated.append(loc.id)
         else:
             skipped_stale_or_duplicate.append(loc.id)
-        if decision.get("alert_eligible") is True:
-            alert_eligible_locations.append(loc.id)
+
+        # Re-read the authoritative persisted decision with strong consistency before alert dispatch:
+        # allows same-run recovery after duplicate write rejection, while never dispatching superseded runs.
+        auth_record = active_store.get_decision_record(
+            night_date=night_date.isoformat(),
+            location_id=loc.id,
+            data_mode=mode,
+        )
+        if auth_record is not None and auth_record.get("run_id") == run_id:
+            auth_dec = auth_record.get("decision") or {}
+            not_yet_dispatched = (
+                auth_record.get("alert_dispatched_run_id") != run_id
+                or bool(event.get("force_alert"))
+            )
+            if (
+                mode == "LIVE"
+                and auth_dec.get("data_mode") == "LIVE"
+                and auth_dec.get("alert_eligible") is True
+                and not_yet_dispatched
+            ):
+                alert_eligible_locations.append(loc.id)
 
     alert_invoked = False
     is_delivery_enabled = (
@@ -191,16 +210,26 @@ def handle_score(
             "night_date": night_date.isoformat(),
             "mode": "LIVE",
             "run_id": run_id,
+            "expected_decision_run_id": run_id,
             "location_ids": alert_eligible_locations,
         }
         invoker = invoke_alert
         if invoker is None:
             alert_fn_name = os.environ.get("ALERT_FUNCTION_NAME", "").strip()
-            if alert_fn_name:
-                invoker = _default_invoke_alert(alert_fn_name)
+            if score_fn_name := alert_fn_name:
+                invoker = _default_invoke_alert(score_fn_name)
         if invoker is not None:
             invoker(alert_payload)
             alert_invoked = True
+            dispatched_at = eval_dt.isoformat()
+            for loc_id in alert_eligible_locations:
+                active_store.mark_alert_dispatched(
+                    night_date=night_date.isoformat(),
+                    location_id=loc_id,
+                    data_mode="LIVE",
+                    run_id=run_id,
+                    dispatched_at=dispatched_at,
+                )
 
     return {
         "status": "ok",

@@ -118,6 +118,15 @@ class PersistenceStore(Protocol):
         location_id: str,
         data_mode: str = "LIVE",
     ) -> dict[str, Any] | None: ...
+    def mark_alert_dispatched(
+        self,
+        *,
+        night_date: str,
+        location_id: str,
+        data_mode: str,
+        run_id: str,
+        dispatched_at: str,
+    ) -> bool: ...
     def get_decision(
         self,
         *,
@@ -354,6 +363,38 @@ class DynamoPersistenceStore:
         )
         item = resp.get("Item")
         return from_dynamodb_value(item) if item is not None else None
+
+    def mark_alert_dispatched(
+        self,
+        *,
+        night_date: str,
+        location_id: str,
+        data_mode: str,
+        run_id: str,
+        dispatched_at: str,
+    ) -> bool:
+        """Record alert dispatch completion conditionally only if run_id is still authoritative."""
+        existing = self.get_decision_record(
+            night_date=night_date,
+            location_id=location_id,
+            data_mode=data_mode,
+        )
+        if existing is None or existing.get("run_id") != run_id:
+            return False
+        updated = dict(existing)
+        updated["alert_dispatched_run_id"] = run_id
+        updated["alert_dispatched_at"] = dispatched_at
+        try:
+            self._decisions.put_item(
+                Item=to_dynamodb_value(updated),
+                ConditionExpression="run_id = :run_id",
+                ExpressionAttributeValues={":run_id": run_id},
+            )
+            return True
+        except Exception as exc:
+            if _is_conditional_check_failed(exc):
+                return False
+            raise
 
     def get_decision(
         self,

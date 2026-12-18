@@ -392,6 +392,7 @@ Resources:
       Environment:
         Variables:
           SCORE_FUNCTION_NAME: !Ref ScoreForecastFunction
+          TELEGRAM_DELIVERY_ENABLED: !Ref TelegramDeliveryEnabled
 
   ReadDecisionsApiRole:
     Type: AWS::IAM::Role

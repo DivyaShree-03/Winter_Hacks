@@ -14,6 +14,7 @@ from backend.aws.telegram_client import (
     default_http_post,
     load_ssm_secret,
     resolve_secret_from_env_or_ssm,
+    sanitize_telegram_error,
     send_telegram_message,
 )
 from backend.common.scoring import DEFAULT_SCORING_CONFIG
@@ -151,24 +152,73 @@ def handle_alert(
 
     bot_token: str | None = None
     if not dry_run:
-        bot_token = resolve_secret_from_env_or_ssm(
-            env_var_name="TELEGRAM_BOT_TOKEN",
-            ssm_param_env_name="TELEGRAM_BOT_TOKEN_SSM_PARAM",
-            secret_loader=secret_loader,
-        )
+        try:
+            bot_token = resolve_secret_from_env_or_ssm(
+                env_var_name="TELEGRAM_BOT_TOKEN",
+                ssm_param_env_name="TELEGRAM_BOT_TOKEN_SSM_PARAM",
+                secret_loader=secret_loader,
+            )
+        except Exception as exc:
+            raise RuntimeError(f"Telegram bot token unavailable: {type(exc).__name__}") from None
+
+    expected_decision_run_id = event.get("expected_decision_run_id")
+    if isinstance(expected_decision_run_id, str):
+        expected_decision_run_id = expected_decision_run_id.strip() or None
+    else:
+        expected_decision_run_id = None
 
     sent_count = 0
     failed_count = 0
     unknown_count = 0
+    skipped_count = 0
+    dry_run_would_send_count = 0
+    error_count = 0
     skipped_locations: dict[str, str] = {}
-    recipient_outcomes: list[dict[str, Any]] = []
+    outcome_counts: dict[str, int] = {}
+    location_outcomes: dict[str, dict[str, Any]] = {}
+
+    def _record_outcome(loc_id: str, outcome_key: str) -> None:
+        outcome_counts[outcome_key] = outcome_counts.get(outcome_key, 0) + 1
+        loc_bucket = location_outcomes.setdefault(
+            loc_id,
+            {
+                "sent": 0,
+                "failed": 0,
+                "unknown": 0,
+                "skipped": 0,
+                "dry_run_would_send": 0,
+                "error": 0,
+                "outcome_counts": {},
+            },
+        )
+        per_loc_counts = loc_bucket["outcome_counts"]
+        per_loc_counts[outcome_key] = per_loc_counts.get(outcome_key, 0) + 1
+        if outcome_key == "SENT":
+            loc_bucket["sent"] += 1
+        elif outcome_key == "FAILED":
+            loc_bucket["failed"] += 1
+        elif outcome_key == "UNKNOWN":
+            loc_bucket["unknown"] += 1
+        elif outcome_key == "dry_run_would_send":
+            loc_bucket["dry_run_would_send"] += 1
+        elif outcome_key.startswith("ERROR"):
+            loc_bucket["error"] += 1
+        else:
+            loc_bucket["skipped"] += 1
 
     for loc in locations:
-        decision = active_store.get_decision(
+        dec_record = active_store.get_decision_record(
             night_date=night_str,
             location_id=loc.id,
             data_mode="LIVE",
         )
+        if dec_record is None:
+            skipped_locations[loc.id] = "missing_decision"
+            continue
+        if expected_decision_run_id is not None and dec_record.get("run_id") != expected_decision_run_id:
+            skipped_locations[loc.id] = "superseded_run_id"
+            continue
+        decision = dec_record.get("decision")
         ok, gate_reason = _validate_live_decision_for_alert(
             decision,
             expected_night_str=night_str,
@@ -192,15 +242,13 @@ def handle_alert(
                     or latest_sub.get("enabled") is not True
                     or latest_sub.get("consent_given") is not True
                 ):
-                    recipient_outcomes.append(
-                        {"location_id": loc.id, "chat_id": chat_id, "outcome": "skipped_unsubscribed"}
-                    )
+                    skipped_count += 1
+                    _record_outcome(loc.id, "skipped_unsubscribed")
                     continue
 
                 if dry_run:
-                    recipient_outcomes.append(
-                        {"location_id": loc.id, "chat_id": chat_id, "outcome": "dry_run_would_send"}
-                    )
+                    dry_run_would_send_count += 1
+                    _record_outcome(loc.id, "dry_run_would_send")
                     continue
 
                 claimed, claim_reason = active_store.claim_delivery_attempt(
@@ -213,13 +261,8 @@ def handle_alert(
                     max_attempts=max_delivery_attempts,
                 )
                 if not claimed:
-                    recipient_outcomes.append(
-                        {
-                            "location_id": loc.id,
-                            "chat_id": chat_id,
-                            "outcome": f"skipped_{claim_reason}",
-                        }
-                    )
+                    skipped_count += 1
+                    _record_outcome(loc.id, f"skipped_{claim_reason}")
                     continue
 
                 assert bot_token is not None
@@ -230,6 +273,11 @@ def handle_alert(
                     http_post=http_post,
                     sleep_fn=sleep_fn,
                 )
+                safe_error = sanitize_telegram_error(
+                    send_res.error,
+                    secrets=(bot_token,),
+                    chat_ids=(chat_id,),
+                )
                 active_store.finalize_delivery_attempt(
                     night_date=night_str,
                     location_id=loc.id,
@@ -238,7 +286,7 @@ def handle_alert(
                     now_iso=now_iso,
                     run_id=run_id,
                     message_id=send_res.message_id,
-                    error=send_res.error,
+                    error=safe_error,
                 )
                 if send_res.disable_subscriber:
                     active_store.disable_subscriber(
@@ -254,25 +302,12 @@ def handle_alert(
                 else:
                     failed_count += 1
 
-                recipient_outcomes.append(
-                    {
-                        "location_id": loc.id,
-                        "chat_id": chat_id,
-                        "outcome": send_res.outcome,
-                        "error": send_res.error,
-                    }
-                )
+                _record_outcome(loc.id, send_res.outcome)
             except Exception as exc:
-                # Isolate failures per recipient so one recipient never blocks another.
+                # Isolate failures per recipient; report only exception class name without chat_id or secrets.
                 failed_count += 1
-                recipient_outcomes.append(
-                    {
-                        "location_id": loc.id,
-                        "chat_id": chat_id,
-                        "outcome": "ERROR",
-                        "error": f"{type(exc).__name__}:{exc}",
-                    }
-                )
+                error_count += 1
+                _record_outcome(loc.id, f"ERROR:{type(exc).__name__}")
 
     return {
         "status": "dry_run" if dry_run else "ok",
@@ -282,8 +317,12 @@ def handle_alert(
         "sent_count": sent_count,
         "failed_count": failed_count,
         "unknown_count": unknown_count,
+        "skipped_count": skipped_count,
+        "dry_run_would_send_count": dry_run_would_send_count,
+        "error_count": error_count,
+        "outcome_counts": outcome_counts,
         "skipped_locations": skipped_locations,
-        "recipient_outcomes": recipient_outcomes,
+        "location_outcomes": location_outcomes,
     }
 
 

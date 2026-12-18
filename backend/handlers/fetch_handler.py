@@ -53,6 +53,7 @@ def handle_fetch(
     store: PersistenceStore | None = None,
     http_get: HttpGetFn = default_http_get,
     invoke_score: InvokeScoreFn | None = None,
+    delivery_enabled: bool | None = None,
     now_fn: Callable[[], datetime] = lambda: datetime.now(IST_TZ),
 ) -> dict[str, Any]:
     """Fetch Open-Meteo forecasts without local disk writes and persist to ForecastsTable."""
@@ -122,7 +123,14 @@ def handle_fetch(
         if summary.get("data_status") == "unavailable":
             unavailable_locations.append(loc.id)
 
-    # Retry recovery: invoke scoring if forecasts were persisted now OR if prior forecasts lack a decision for this run_id.
+    is_delivery_enabled = (
+        delivery_enabled
+        if delivery_enabled is not None
+        else os.environ.get("TELEGRAM_DELIVERY_ENABLED", "false").strip().lower() == "true"
+    )
+
+    # Retry recovery: invoke scoring if forecasts were persisted now OR if prior forecasts
+    # lack a decision for this run_id OR an eligible LIVE alert dispatch has not completed.
     needs_scoring = bool(persisted_locations) or bool(payload.get("force_score"))
     if not needs_scoring and existing_locations:
         for loc in locations:
@@ -134,6 +142,15 @@ def handle_fetch(
             if dec_record is None or dec_record.get("run_id") != run_id:
                 needs_scoring = True
                 break
+            if is_delivery_enabled and mode == "LIVE":
+                dec_payload = dec_record.get("decision") or {}
+                is_alert_eligible = (
+                    dec_record.get("alert_eligible") is True
+                    or dec_payload.get("alert_eligible") is True
+                )
+                if is_alert_eligible and dec_record.get("alert_dispatched_run_id") != run_id:
+                    needs_scoring = True
+                    break
 
     score_invoked = False
     if needs_scoring:
